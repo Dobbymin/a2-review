@@ -55,21 +55,7 @@ impl Streams {
         // Drop after the owned child group and its private temp files are gone.
         let _signals = ShutdownSignals::install().map_err(|e| e.to_string())?;
         let generation = self.interrupts.load(Ordering::Relaxed);
-        let bin = std::env::current_exe().map_err(|e| e.to_string())?;
-        // If the child is interrupted inside an adapter, its prompt file need not
-        // survive. Keep it (and other temporary files) private to this run.
-        let temp = tempfile::Builder::new()
-            .prefix("a2review-watch-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .map_err(|e| format!("could not create private watch temp directory: {e}"))?;
-        let mut command = Command::new(bin);
-        command
-            .arg("--config")
-            .arg(config)
-            .arg("watch")
-            .args(args)
-            .env("TMPDIR", temp.path());
+        let (command, temp) = watch_command(config, args)?;
         let outcome = self.run(command, generation, "review", "검토를 중단했습니다.");
         let cleanup = temp
             .close()
@@ -95,30 +81,7 @@ impl Streams {
         {
             let _signals = ShutdownSignals::install().map_err(|e| e.to_string())?;
             let generation = self.interrupts.load(Ordering::Relaxed);
-            #[cfg(target_os = "macos")]
-            let command = {
-                let mut cmd = Command::new("tail");
-                cmd.args(["-n", "20", "-F"]).arg(
-                    a2review_core::config::home_dir()
-                        .join("Library")
-                        .join("Logs")
-                        .join("a2review.log"),
-                );
-                cmd
-            };
-            #[cfg(target_os = "linux")]
-            let command = {
-                let mut cmd = Command::new("journalctl");
-                cmd.args([
-                    "--user",
-                    "--unit=a2review.service",
-                    "--no-pager",
-                    "-n",
-                    "20",
-                    "-f",
-                ]);
-                cmd
-            };
+            let command = log_command()?;
             println!("백그라운드 데몬 로그 (Ctrl+C로 로그만 닫기)");
             self.run(
                 command,
@@ -167,6 +130,63 @@ impl Streams {
     }
 }
 
+mod capture;
+pub(crate) use capture::{Capture, CaptureKind, sanitize_line};
+
+#[cfg(unix)]
+fn watch_command(config: &Path, args: &[&str]) -> Result<(Command, tempfile::TempDir), String> {
+    let bin = std::env::current_exe().map_err(|e| e.to_string())?;
+    // If the child is interrupted inside an adapter, its prompt file need not
+    // survive. Keep it (and other temporary files) private to this run.
+    let temp = tempfile::Builder::new()
+        .prefix("a2review-watch-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| format!("could not create private watch temp directory: {e}"))?;
+    let mut command = Command::new(bin);
+    command
+        .arg("--config")
+        .arg(config)
+        .arg("watch")
+        .args(args)
+        .env("TMPDIR", temp.path());
+    Ok((command, temp))
+}
+
+#[cfg(unix)]
+fn log_command() -> Result<Command, String> {
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut cmd = Command::new("tail");
+        cmd.args(["-n", "20", "-F"]).arg(
+            a2review_core::config::home_dir()
+                .join("Library")
+                .join("Logs")
+                .join("a2review.log"),
+        );
+        cmd
+    };
+    #[cfg(target_os = "linux")]
+    let command = {
+        let mut cmd = Command::new("journalctl");
+        cmd.args([
+            "--user",
+            "--unit=a2review.service",
+            "--no-pager",
+            "-n",
+            "20",
+            "-f",
+        ]);
+        cmd
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        Ok(command)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err("Daemon logs are supported only on macOS and Linux.".into())
+}
+
 #[cfg(unix)]
 const SHUTDOWN_SIGNALS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
 
@@ -209,18 +229,26 @@ fn register_interrupt(handler: impl FnMut() + Send + 'static) -> Result<(), Stri
 }
 
 #[cfg(unix)]
-struct ShutdownSignals {
-    previous: [Option<libc::sigaction>; SHUTDOWN_SIGNALS.len()],
+pub(crate) struct ShutdownSignals {
+    previous: [Option<(libc::c_int, libc::sigaction)>; 3],
 }
 
 #[cfg(unix)]
 impl ShutdownSignals {
     fn install() -> io::Result<Self> {
+        Self::install_for(SHUTDOWN_SIGNALS)
+    }
+
+    pub(crate) fn install_tui() -> io::Result<Self> {
+        Self::install_for([libc::SIGTERM, libc::SIGHUP, libc::SIGINT])
+    }
+
+    fn install_for(signals: impl IntoIterator<Item = libc::c_int>) -> io::Result<Self> {
         SHUTDOWN_SIGNAL.store(0, Ordering::Relaxed);
         let mut guard = Self {
-            previous: [None; SHUTDOWN_SIGNALS.len()],
+            previous: [None; 3],
         };
-        for (slot, signal) in guard.previous.iter_mut().zip(SHUTDOWN_SIGNALS) {
+        for (slot, signal) in guard.previous.iter_mut().zip(signals) {
             // SAFETY: POSIX sigaction structure uses integer/function-pointer fields
             // and a signal set. Initialize the mask and use writable old-action storage.
             let previous = unsafe {
@@ -234,7 +262,7 @@ impl ShutdownSignals {
                 }
                 previous
             };
-            *slot = Some(previous);
+            *slot = Some((signal, previous));
         }
         Ok(guard)
     }
@@ -243,23 +271,40 @@ impl ShutdownSignals {
 #[cfg(unix)]
 impl Drop for ShutdownSignals {
     fn drop(&mut self) {
-        for (previous, signal) in self.previous.iter().zip(SHUTDOWN_SIGNALS).rev() {
-            if let Some(previous) = previous {
-                // SAFETY: the action was initialized by sigaction for this signal.
-                unsafe { libc::sigaction(signal, previous, ptr::null_mut()) };
-            }
+        for &(signal, ref previous) in self.previous.iter().rev().flatten() {
+            // SAFETY: the action was initialized by sigaction for this signal.
+            unsafe { libc::sigaction(signal, previous, ptr::null_mut()) };
         }
         let signal = SHUTDOWN_SIGNAL.load(Ordering::Relaxed);
         if signal != 0 {
             // The caller has now reaped its child and removed private temporary
             // files. Keep standard Unix exit status instead of returning to menu.
-            // SAFETY: the handler stores only the two installed POSIX signals.
+            // SAFETY: the handler stores only the installed POSIX signals.
             unsafe {
                 libc::signal(signal, libc::SIG_DFL);
                 libc::raise(signal);
             }
             std::process::exit(128 + signal);
         }
+    }
+}
+
+pub(crate) fn shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        SHUTDOWN_SIGNAL.load(Ordering::Relaxed) != 0
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    pub(crate) fn install_tui() -> std::io::Result<Self> {
+        Ok(Self)
     }
 }
 
@@ -312,7 +357,7 @@ fn wait_for_stream(
 }
 
 #[cfg(unix)]
-fn stop_group(child: &mut Child) -> io::Result<()> {
+pub(crate) fn stop_group(child: &mut Child) -> io::Result<()> {
     let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
     let terminated = signal_group(pgid, libc::SIGTERM);
     if terminated.is_ok() {
@@ -320,9 +365,32 @@ fn stop_group(child: &mut Child) -> io::Result<()> {
     }
     // Reap the direct child only after the last group signal. Its PID is the
     // PGID and must remain reserved until then, even if the leader exits first.
-    signal_group(pgid, libc::SIGKILL)?;
+    if let Err(error) = signal_group(pgid, libc::SIGKILL) {
+        // A child might exit during the grace period. Preserve the original
+        // signal failure for a live child, but reap an exited leader.
+        if !(cfg!(target_os = "macos")
+            && error.raw_os_error() == Some(libc::EPERM)
+            && child.try_wait()?.is_some())
+        {
+            return Err(error);
+        }
+    }
     child.wait()?;
     Ok(())
+}
+
+/// Finalize a leader already observed exited via waitid(WNOWAIT).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn finish_group(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+    let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
+    if let Err(error) = signal_group(pgid, libc::SIGKILL) {
+        // Darwin reports EPERM when the only member is the zombie leader.
+        // Do not treat that as failure after observing definite leader exit.
+        if !(cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM)) {
+            return Err(error);
+        }
+    }
+    child.wait()
 }
 
 #[cfg(unix)]

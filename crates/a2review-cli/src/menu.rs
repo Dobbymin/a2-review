@@ -9,11 +9,11 @@ use std::process::ExitCode;
 
 const GH_MISSING: &str = "gh CLI를 설치하고 다시 시도하세요: https://cli.github.com/";
 
-fn gh_for(cfg: Option<&Config>) -> GhClient {
+pub(crate) fn gh_for(cfg: Option<&Config>) -> GhClient {
     GhClient::new(cfg.map_or("gh", |c| c.gh_bin.as_str()))
 }
 
-fn describe_auth(status: &AuthStatus) -> String {
+pub(crate) fn describe_auth(status: &AuthStatus) -> String {
     match status {
         AuthStatus::LoggedIn(user) => format!("@{user}"),
         AuthStatus::LoggedOut => "미로그인 (a2review auth login)".into(),
@@ -66,7 +66,7 @@ fn report<T>(result: Result<T, String>) -> Option<T> {
     }
 }
 
-fn offer_login(gh: &GhClient) -> Result<bool, String> {
+pub(crate) fn offer_login(gh: &GhClient) -> Result<bool, String> {
     if prompt("브라우저에서 GitHub에 로그인할까요? [y/N]: ")?
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "y" | "yes"))
     {
@@ -76,7 +76,7 @@ fn offer_login(gh: &GhClient) -> Result<bool, String> {
     Ok(false)
 }
 
-fn auth_menu(gh: &GhClient, status: Option<&AuthStatus>) -> Result<bool, String> {
+pub(crate) fn auth_menu(gh: &GhClient, status: Option<&AuthStatus>) -> Result<bool, String> {
     match status {
         Some(AuthStatus::LoggedIn(user)) => {
             println!(
@@ -97,7 +97,7 @@ fn auth_menu(gh: &GhClient, status: Option<&AuthStatus>) -> Result<bool, String>
     }
 }
 
-fn review_config<'a>(
+pub(crate) fn review_config<'a>(
     cfg: Option<&'a Config>,
     status: Option<&AuthStatus>,
 ) -> Result<&'a Config, String> {

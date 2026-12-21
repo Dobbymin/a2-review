@@ -1,6 +1,7 @@
 mod menu;
 mod repos;
 mod stream;
+mod tui;
 
 use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
@@ -26,13 +27,27 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Run without a subcommand to open the interactive mode selector
+    /// Use the original line-oriented menu instead of the fullscreen dashboard.
+    #[arg(long, global = true)]
+    plain: bool,
+
+    /// Output status as JSON when no command is specified.
+    #[arg(long)]
+    json: bool,
+
+    /// Run without a subcommand to open the interactive dashboard
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Internal, noninteractive status or menu preparation.
+    #[command(hide = true)]
+    TuiProbe { action: tui::Probe },
+    /// Internal foreground dialog; conversational prompts never enter the stream.
+    #[command(hide = true)]
+    TuiDialog { action: tui::Dialog },
     /// Manage authentication via the GitHub CLI (no token is stored by A2Review)
     Auth {
         #[command(subcommand)]
@@ -196,11 +211,48 @@ fn run() -> std::result::Result<ExitCode, String> {
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(default_config_path);
 
-    let Some(command) = cli.command else {
-        return menu::run_interactive(&cfg_path);
+    let command = match (cli.command, cli.json) {
+        (None, true) => Commands::Status { json: true },
+        (None, false) if !cli.plain && tui::interactive() => return tui::run(&cfg_path),
+        (None, false) => return menu::run_interactive(&cfg_path),
+        (
+            Some(Commands::Review {
+                pr, repo, dry_run, ..
+            }),
+            true,
+        ) => Commands::Review {
+            pr,
+            repo,
+            dry_run,
+            json: true,
+        },
+        (
+            Some(Commands::Watch {
+                once,
+                interval,
+                repo,
+                dry_run,
+                ..
+            }),
+            true,
+        ) => Commands::Watch {
+            once,
+            interval,
+            repo,
+            dry_run,
+            json: true,
+        },
+        (Some(Commands::Status { .. }), true) => Commands::Status { json: true },
+        (Some(_), true) => return Err("--json is supported for status, review, and watch".into()),
+        (Some(command), false) => command,
     };
 
     match command {
+        Commands::TuiProbe { action } => {
+            println!("{}", action.execute(&cfg_path)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::TuiDialog { action } => tui::dialog(&cfg_path, action).map(|_| ExitCode::SUCCESS),
         Commands::Auth { action } => menu::auth_command(&cfg_path, action),
         Commands::Repo { action } => repos::run(&cfg_path, action).map(|()| ExitCode::SUCCESS),
         Commands::Init {

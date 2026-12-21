@@ -82,6 +82,21 @@ a2review daemon status
 a2review verify 42
 ```
 
+Running `a2review` in a terminal opens the fullscreen dashboard. Use **1 Repos**
+to toggle the selected repository with Enter or Space, **2 Stream** to browse
+recent reviews and live output, and **3 Menu** to choose an action. Switching
+tabs does not stop a stream. Use j/k or arrows to move, Ctrl-d/u for 12 lines,
+g/G for the beginning/end, and the wheel to scroll. Click a tab or pane to
+focus it; **m** releases the mouse for terminal text selection. Esc/s stops
+the active stream and **q** restores your terminal. GitHub prompts and repository
+management temporarily use the normal terminal, then return to the dashboard.
+
+Use `a2review --plain` for the original line menu. Redirected streams, CI and
+`TERM=dumb` also use that menu. `NO_COLOR` keeps the dashboard but disables
+color and emphasis. `a2review --json` is shorthand for `status --json`.
+Captured live streams use Unix process groups; elsewhere use the plain menu
+for foreground reviews. The stream retains the latest 1,000 lines in memory.
+
 Foreground watch reloads the config between polls. Disabling or removing a
 repository applies to the next poll, not a review already underway. If the
 config becomes missing or invalid, watch stops rather than reusing old settings.
