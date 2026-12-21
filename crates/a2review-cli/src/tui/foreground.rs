@@ -92,10 +92,8 @@ fn completed(child: &mut Child) -> io::Result<Option<ExitStatus>> {
     if info.si_signo == 0 {
         return Ok(None);
     }
-    if matches!(info.si_code, libc::CLD_STOPPED | libc::CLD_TRAPPED) {
-        crate::stream::stop_group(child)?;
-        return child.wait().map(Some);
-    }
+    // A stopped/trapped helper cannot act on SIGTERM until resumed. Kill the
+    // group before reaping its reserved leader, just as when it has exited.
     crate::stream::finish_group(child).map(Some)
 }
 
@@ -194,5 +192,31 @@ fn check(code: libc::c_int) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, time::Instant};
+
+    #[test]
+    fn a_stopped_helper_is_killed_and_reaped() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child = ActiveChild(Some(child));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = completed(child.0.as_mut().unwrap()).unwrap() {
+                child.0.take();
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+                break;
+            }
+            assert!(Instant::now() < deadline, "stopped helper was not reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

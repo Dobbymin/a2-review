@@ -379,16 +379,18 @@ pub(crate) fn stop_group(child: &mut Child) -> io::Result<()> {
     Ok(())
 }
 
-/// Finalize a leader already observed exited via waitid(WNOWAIT).
+/// Finalize a leader observed exited or stopped via waitid(WNOWAIT).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn finish_group(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
     if let Err(error) = signal_group(pgid, libc::SIGKILL) {
         // Darwin reports EPERM when the only member is the zombie leader.
-        // Do not treat that as failure after observing definite leader exit.
-        if !(cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM)) {
-            return Err(error);
+        // Reap it only if it has actually exited; do not block on a live,
+        // stopped leader if the group signal failed.
+        if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) {
+            return child.try_wait()?.ok_or(error);
         }
+        return Err(error);
     }
     child.wait()
 }

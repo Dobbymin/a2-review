@@ -19,7 +19,11 @@ impl Capture {
         Err("Captured streams require Unix process groups; use --plain on this platform.".into())
     }
 
-    pub(crate) fn poll(&mut self, _lines: &mut Vec<String>) -> Result<bool, String> {
+    pub(crate) fn poll(
+        &mut self,
+        _stdout: &mut Vec<String>,
+        _stderr: &mut Vec<String>,
+    ) -> Result<bool, String> {
         Ok(true)
     }
 }
@@ -92,13 +96,17 @@ mod unix {
 
         /// Read a bounded batch from both nonblocking pipes; neither output
         /// stream can starve keyboard input or the other pipe.
-        pub(crate) fn poll(&mut self, lines: &mut Vec<String>) -> Result<bool, String> {
+        pub(crate) fn poll(
+            &mut self,
+            stdout: &mut Vec<String>,
+            stderr: &mut Vec<String>,
+        ) -> Result<bool, String> {
             if self.status.is_none() {
                 self.status = exited(&mut self.child).map_err(|e| e.to_string())?;
             }
             let ended = self.status.is_some();
-            self.stdout.read(lines, ended).map_err(|e| e.to_string())?;
-            self.stderr.read(lines, ended).map_err(|e| e.to_string())?;
+            self.stdout.read(stdout, ended).map_err(|e| e.to_string())?;
+            self.stderr.read(stderr, ended).map_err(|e| e.to_string())?;
             match self.status.filter(|_| self.stdout.eof && self.stderr.eof) {
                 Some(status) if status.success() => Ok(true),
                 Some(status) => Err(format!("Stream exited with {status}")),
@@ -220,10 +228,11 @@ mod unix {
                 status: None,
                 _temp: None,
             };
-            let mut lines = Vec::new();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                match capture.poll(&mut lines) {
+                match capture.poll(&mut stdout, &mut stderr) {
                     Ok(false) => {
                         assert!(Instant::now() < deadline);
                         thread::sleep(Duration::from_millis(5));
@@ -235,8 +244,8 @@ mod unix {
                     Ok(true) => panic!("child should report exit failure"),
                 }
             }
-            lines.sort();
-            assert_eq!(lines, ["stderr", "stdout"]);
+            assert_eq!(stdout, ["stdout"]);
+            assert_eq!(stderr, ["stderr"]);
         }
     }
 }
@@ -298,7 +307,9 @@ impl Text {
                 self.utf8[0] = byte;
                 self.len = 1;
             } else {
-                let ch = if byte <= 0x9f {
+                // Only ASCII is decoded directly. Standalone continuation bytes
+                // are invalid UTF-8, even when they numerically match C1 controls.
+                let ch = if byte.is_ascii() {
                     char::from(byte)
                 } else {
                     '�'
@@ -399,13 +410,21 @@ mod tests {
         for chunk in [
             b"\x1b[31m\xec".as_slice(),
             b"\x95\x88\x1b]52;c;hidden\x1b",
-            b"\\\xc2\x90ignored\xc2\x9c\x9b2J!\r\n",
+            b"\\\xc2\x90ignored\xc2\x9c\xc2\x9b2J!\r\n",
             b"tail",
         ] {
             text.push(chunk, &mut lines);
         }
         text.finish(&mut lines);
         assert_eq!(lines, ["안!", "tail"]);
+    }
+
+    #[test]
+    fn malformed_c1_bytes_do_not_start_control_sequences_or_hide_the_next_line() {
+        let mut text = Text::default();
+        let mut lines = Vec::new();
+        text.push(b"\x90dcs\x9b2J\x9dosc\nvisible\x80\x9f\n", &mut lines);
+        assert_eq!(lines, ["�dcs�2J�osc", "visible��"]);
     }
 
     #[test]

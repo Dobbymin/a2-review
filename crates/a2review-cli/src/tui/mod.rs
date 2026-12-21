@@ -248,10 +248,11 @@ impl Dashboard<'_> {
         let Some(capture) = &mut self.capture else {
             return false;
         };
-        let mut lines = Vec::new();
-        let result = capture.poll(&mut lines);
-        let changed = !lines.is_empty() || !matches!(result, Ok(false));
-        for line in lines {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = capture.poll(&mut stdout, &mut stderr);
+        let changed = !stdout.is_empty() || !stderr.is_empty() || !matches!(result, Ok(false));
+        for line in stdout.into_iter().chain(stderr) {
             self.state.push_line(&line);
         }
         match result {
@@ -360,7 +361,12 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         }
-        let action = match event::read().map_err(err)? {
+        let input = match event::read() {
+            Ok(input) => input,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let action = match input {
             Event::Key(key) => app.state.key(key),
             Event::Mouse(mouse) => app.state.click(mouse),
             Event::Resize(_, _) => Action::None,

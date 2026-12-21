@@ -62,7 +62,9 @@ pub(super) struct Pending {
     #[cfg(unix)]
     started: Instant,
     #[cfg(unix)]
-    result: Option<String>,
+    payload: Option<String>,
+    #[cfg(unix)]
+    failure_hint: Option<String>,
     #[cfg(not(unix))]
     result: Option<Result<Value, String>>,
 }
@@ -78,17 +80,23 @@ impl Pending {
                     .expect("all probe variants are named")
                     .get_name(),
             );
-            Ok(Self {
-                after,
-                capture: Capture::spawn(cmd, None)?,
-                started: Instant::now(),
-                result: None,
-            })
+            Self::spawn(cmd, after)
         }
         #[cfg(not(unix))]
         Ok(Self {
             after,
             result: Some(probe.execute(path)),
+        })
+    }
+
+    #[cfg(unix)]
+    fn spawn(cmd: Command, after: After) -> Result<Self, String> {
+        Ok(Self {
+            after,
+            capture: Capture::spawn(cmd, None)?,
+            started: Instant::now(),
+            payload: None,
+            failure_hint: None,
         })
     }
 
@@ -100,20 +108,62 @@ impl Pending {
                     "GitHub 또는 데몬 상태 확인 시간 초과. 실행 상태를 확인하세요.".into(),
                 ));
             }
-            let mut lines = Vec::new();
-            let done = self.capture.poll(&mut lines);
-            if let Some(last) = lines.pop() {
-                self.result = Some(last);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let done = self.capture.poll(&mut stdout, &mut stderr);
+            if let Some(line) = stdout.into_iter().rfind(|line| !line.trim().is_empty()) {
+                self.payload = Some(line);
+            }
+            if let Some(line) = stderr.into_iter().rfind(|line| !line.trim().is_empty()) {
+                self.failure_hint = Some(line);
             }
             match done {
                 Ok(false) => None,
                 Ok(true) => {
-                    Some(serde_json::from_str(self.result.as_deref().unwrap_or("")).map_err(err))
+                    Some(serde_json::from_str(self.payload.as_deref().unwrap_or("")).map_err(err))
                 }
-                Err(e) => Some(Err(self.result.take().unwrap_or(e))),
+                Err(e) => Some(Err(match self.failure_hint.take() {
+                    Some(hint) => format!("{e}: {hint}"),
+                    None => e,
+                })),
             }
         }
         #[cfg(not(unix))]
         self.result.take()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn output(script: &str) -> Result<Value, String> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        let mut probe = Pending::spawn(cmd, After::Inspect(false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(value) = probe.poll() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "fixture probe did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn only_stdout_can_supply_a_successful_probe_payload() {
+        let result = output(r#"printf '%s\n' '{"ok":true}'; printf '%s\n' '{"ok":false}' >&2"#);
+        assert_eq!(result.unwrap(), json!({"ok":true}));
+        assert!(output(r#"printf '%s\n' '{"ok":true}' >&2"#).is_err());
+    }
+
+    #[test]
+    fn failed_probe_uses_stderr_only_as_diagnostic() {
+        let error =
+            output("printf 'no-newline diagnostic' >&2; printf 'not a hint'; exit 7").unwrap_err();
+        assert!(error.contains("exit status: 7"), "{error}");
+        assert!(error.ends_with("no-newline diagnostic"), "{error}");
+        assert!(!error.contains("not a hint"), "{error}");
     }
 }

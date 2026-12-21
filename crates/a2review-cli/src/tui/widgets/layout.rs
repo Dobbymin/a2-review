@@ -142,23 +142,36 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
         stream,
     );
 
-    let compact = "[Tab/1-3] [j/k] [Ctrl-d/u] [g/G] [m] [Esc/s] [q]";
-    let shortcuts = if usize::from(footer.width) >= Line::raw(SHORTCUTS).width() {
-        SHORTCUTS
-    } else if usize::from(footer.width) >= compact.len() {
-        compact
-    } else {
-        "[q] 종료"
-    };
-    let footer_text = if state.status.is_empty() {
-        shortcuts.to_owned()
-    } else {
-        format!("{shortcuts}  ·  {}", clean(&state.status))
-    };
+    let footer_text = footer_text(&state.status, usize::from(footer.width));
     frame.render_widget(
         Paragraph::new(footer_text).style(styled(Color::Gray, false)),
         footer,
     );
+}
+
+fn footer_text(status: &str, width: usize) -> String {
+    const HINTS: [&str; 3] = [
+        SHORTCUTS,
+        "[Tab/1-3] [j/k] [Ctrl-d/u] [g/G] [m] [Esc/s] [q]",
+        "[q] 종료",
+    ];
+    let status = clean(status);
+    let fit = |remaining| {
+        HINTS
+            .iter()
+            .copied()
+            .find(|hint| Line::raw(*hint).width() <= remaining)
+    };
+    if status.is_empty() {
+        return fit(width).unwrap_or(HINTS[2]).to_owned();
+    }
+    const SEP: &str = "  ·  ";
+    let remaining =
+        width.saturating_sub(Line::raw(status.as_str()).width() + Line::raw(SEP).width());
+    match fit(remaining) {
+        Some(hint) => format!("{status}{SEP}{hint}"),
+        None => status,
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +181,25 @@ mod tests {
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn footer_prioritizes_status_and_keeps_shortcuts_when_they_fit() {
+        let status = "인증 상태를 확인할 수 없습니다.";
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut state = State::default();
+        state.status = status.into();
+        terminal
+            .draw(|frame| render(frame, &mut state, false))
+            .unwrap();
+        let footer: String = terminal.backend().buffer().content[2900..]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(footer.starts_with("인 증"), "{footer}");
+        assert!(footer.contains("[q]"), "{footer}");
+        assert_eq!(footer_text(status, 20), status);
+        assert!(footer_text("", 100).starts_with("[Tab/1-3]"));
+    }
 
     #[test]
     fn banner_switches_at_both_thresholds_and_no_color_has_no_styles() {
