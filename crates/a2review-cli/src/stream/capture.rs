@@ -16,6 +16,10 @@ pub(crate) struct Capture;
 
 #[cfg(not(unix))]
 impl Capture {
+    pub(crate) fn start_update(_config: &Path) -> Result<Self, String> {
+        Err("Updates are unavailable for this platform.".into())
+    }
+
     pub(crate) fn start(
         _config: &Path,
         _kind: CaptureKind,
@@ -51,9 +55,19 @@ mod unix {
         stdout: Pipe<ChildStdout>,
         stderr: Pipe<ChildStderr>,
         _temp: Option<tempfile::TempDir>,
+        terminate_on_drop: bool,
     }
 
     impl Capture {
+        pub(crate) fn start_update(config: &Path) -> Result<Self, String> {
+            let mut command =
+                std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            command.arg("--config").arg(config).arg("update");
+            // The update may already be checking a replaced executable. Let it
+            // finish or roll back if its dashboard is killed or panics.
+            Self::spawn_capture(command, None, false)
+        }
+
         pub(crate) fn start(
             config: &Path,
             kind: CaptureKind,
@@ -81,8 +95,16 @@ mod unix {
         }
 
         pub(crate) fn spawn(
+            command: std::process::Command,
+            temp: Option<tempfile::TempDir>,
+        ) -> Result<Self, String> {
+            Self::spawn_capture(command, temp, true)
+        }
+
+        fn spawn_capture(
             mut command: std::process::Command,
             temp: Option<tempfile::TempDir>,
+            terminate_on_drop: bool,
         ) -> Result<Self, String> {
             let mut child = command
                 .process_group(0)
@@ -100,9 +122,12 @@ mod unix {
                     stdout,
                     stderr,
                     _temp: temp,
+                    terminate_on_drop,
                 }),
                 (Err(e), _) | (_, Err(e)) => {
-                    let _ = stop_group(&mut child);
+                    if terminate_on_drop {
+                        let _ = stop_group(&mut child);
+                    }
                     Err(format!("Could not configure stream pipe: {e}"))
                 }
             }
@@ -131,7 +156,7 @@ mod unix {
 
     impl Drop for Capture {
         fn drop(&mut self) {
-            if self.status.is_none() {
+            if self.terminate_on_drop && self.status.is_none() {
                 let _ = stop_group(&mut self.child);
             }
         }
@@ -223,6 +248,29 @@ mod unix {
         };
 
         #[test]
+        fn closing_update_capture_allows_the_child_to_finish() {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "/bin/sleep 0.15; exit 42"]);
+            let capture = Capture::spawn_capture(command, None, false).unwrap();
+            let pid = i32::try_from(capture.child.id()).unwrap();
+            drop(capture);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut status = 0;
+            // SAFETY: status is writable and pid belongs to our own child.
+            loop {
+                let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if result == pid {
+                    break;
+                }
+                assert_eq!(result, 0);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 42);
+        }
+
+        #[test]
         fn captures_both_pipes_and_reports_child_exit_after_final_line() {
             let mut child = Command::new("/bin/sh")
                 .args([
@@ -241,6 +289,7 @@ mod unix {
                 child,
                 status: None,
                 _temp: None,
+                terminate_on_drop: true,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();

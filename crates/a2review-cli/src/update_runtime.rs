@@ -248,6 +248,39 @@ fn check_start(binary: &Path, config: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+struct FinishInstall(libc::sigset_t);
+
+#[cfg(unix)]
+impl FinishInstall {
+    fn defer_shutdown() -> io::Result<Self> {
+        // SAFETY: pthread_sigmask receives initialized signal sets on the
+        // calling thread. Other process-group members keep their own masks.
+        unsafe {
+            let mut blocked = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut blocked);
+            for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+                libc::sigaddset(&mut blocked, signal);
+            }
+            let result = libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut old);
+            if result == 0 {
+                Ok(Self(old))
+            } else {
+                Err(io::Error::from_raw_os_error(result))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FinishInstall {
+    fn drop(&mut self) {
+        // SAFETY: this restores the same thread's prior mask.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn run_update(config: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
@@ -271,6 +304,9 @@ pub(crate) fn run_update(config: &Path) -> Result<(), String> {
         cfg.as_ref().map(|cfg| cfg.state_dir.as_path()),
         Instant::now() + Duration::from_secs(30),
     )?;
+    // Do not leave an unprobed binary installed if this terminal is closed
+    // between the atomic swap and startup verification or rollback.
+    let _installing = FinishInstall::defer_shutdown().map_err(|e| e.to_string())?;
     next.activate().map_err(|e| e.to_string())?;
     let version = next.version().to_owned();
     // Check the installed path, not only the staged file. It has already been
@@ -301,6 +337,27 @@ pub(crate) fn run_update(_: &Path) -> Result<(), String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_defers_shutdown_and_restores_the_thread_mask() {
+        fn signals() -> [bool; 3] {
+            // SAFETY: a null new mask reads into initialized old mask storage.
+            unsafe {
+                let mut mask = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
+                    0
+                );
+                [libc::SIGHUP, libc::SIGTERM, libc::SIGINT]
+                    .map(|signal| libc::sigismember(&mask, signal) == 1)
+            }
+        }
+        let before = signals();
+        let installing = FinishInstall::defer_shutdown().unwrap();
+        assert_eq!(signals(), [true; 3]);
+        drop(installing);
+        assert_eq!(signals(), before);
+    }
 
     #[test]
     fn replaced_binary_cannot_start_a_review() {

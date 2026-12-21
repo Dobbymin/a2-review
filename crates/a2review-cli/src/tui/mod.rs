@@ -158,6 +158,7 @@ struct Dashboard<'a> {
     path: &'a Path,
     state: State,
     capture: Option<Capture>,
+    updater: Option<Capture>,
     capture_kind: Option<CaptureKind>,
     deferred_capture: Option<CaptureKind>,
     pending: Option<Pending>,
@@ -341,8 +342,31 @@ impl Dashboard<'_> {
         }
         Ok(())
     }
+    fn poll_update(&mut self) -> bool {
+        let Some(updater) = &mut self.updater else {
+            return false;
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = updater.poll(&mut stdout, &mut stderr);
+        let changed = !stdout.is_empty() || !stderr.is_empty() || !matches!(result, Ok(false));
+        for line in stdout.into_iter().chain(stderr) {
+            self.message(&line);
+        }
+        if !matches!(result, Ok(false)) {
+            self.updater = None;
+            if let Err(error) = result {
+                self.message(&format!("업데이트 실패: {error}"));
+            }
+        }
+        changed
+    }
     fn menu(&mut self, screen: &mut Screen) -> Result<(), String> {
-        if self.capture.is_some()
+        if self.updater.is_some() {
+            return Err("업데이트가 끝난 뒤 다시 시도하세요.".into());
+        }
+        let i = self.state.menu_index;
+        if (self.capture.is_some() && i != state::MENU_UPDATE)
             || self
                 .pending
                 .as_ref()
@@ -353,7 +377,12 @@ impl Dashboard<'_> {
         // Explicit actions supersede the read-only background summary.
         self.pending = None;
         self.onboard = false;
-        let i = self.state.menu_index;
+        if i == state::MENU_UPDATE {
+            self.updater = Some(Capture::start_update(self.path)?);
+            self.state.tab = ActiveTab::Stream;
+            self.message("업데이트를 확인합니다.");
+            return Ok(());
+        }
         if i == 5 || i == 6 {
             let res = screen.suspend_tui(
                 self.path,
@@ -389,6 +418,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         path,
         state: State::default(),
         capture: None,
+        updater: None,
         capture_kind: None,
         deferred_capture: None,
         pending: None,
@@ -418,6 +448,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     let mut resume_after_update = None;
     while !shutdown_requested() {
         draw |= app.poll_probe(&binary);
+        draw |= app.poll_update();
         if binary.replaced() {
             resume_after_update = app
                 .deferred_capture
@@ -425,6 +456,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
                 .or(resume_after_update);
             if binary.ready_replacement()
                 && app.pending.is_none()
+                && app.updater.is_none()
                 && matches!(app.capture_kind, None | Some(CaptureKind::Logs))
             {
                 let mode = match resume_after_update {
@@ -490,6 +522,9 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         };
         draw = true;
         match action {
+            Action::Quit | Action::Stop if app.updater.is_some() => {
+                app.message("업데이트가 끝날 때까지 기다려 주세요.");
+            }
             Action::Quit => break,
             Action::Stop => {
                 app.capture_kind = None;
@@ -518,6 +553,18 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
                 app.reload_heartbeat_and_logs();
             }
             _ => {}
+        }
+    }
+    // On a terminal shutdown, give the updater a brief opportunity to finish
+    // and keep draining the watch pipe while it releases its review lock.
+    // A longer update may complete independently of this dashboard.
+    if shutdown_requested() && app.updater.is_some() {
+        screen.leave().map_err(err)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.updater.is_some() && std::time::Instant::now() < deadline {
+            app.poll_update();
+            app.poll();
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     drop(app);
