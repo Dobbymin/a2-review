@@ -407,7 +407,7 @@ fn decide_with_runner(
     store: &mut StateStore,
     opts: ReviewOptions,
     on_log: &mut dyn FnMut(&str),
-    runner: fn(&ReviewerProfile, &str, &Path) -> crate::adapters::AdapterOutput,
+    runner: fn(&ReviewerProfile, &str, &Path, &Path) -> crate::adapters::AdapterOutput,
 ) -> Result<ReviewActionReport> {
     let dry_run = opts.dry_run;
     cfg.validate_reviewer_policies()?;
@@ -675,13 +675,13 @@ fn decide_with_runner(
     let reviewer = candidates
         .iter()
         .copied()
-        .find(|r| check_adapter_isolation(r).is_ok());
+        .find(|r| check_adapter_isolation(r, &cfg.state_dir).is_ok());
     let Some(reviewer) = reviewer else {
         return Ok(record_skip(
             &d,
             store,
             "isolation_unverified",
-            "No eligible reviewer has verified read-only isolation (AGY is blocked; enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
+            "No eligible reviewer has verified read-only isolation (verify AGY with `a2review doctor --smoke`, or enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
         ));
     };
     d.reviewer = Some(reviewer);
@@ -798,7 +798,7 @@ fn decide_with_runner(
     let mut invoked_any = false;
     for (idx, candidate) in candidates.iter().enumerate() {
         d.reviewer = Some(candidate);
-        if let Err(reason) = check_adapter_isolation(candidate) {
+        if let Err(reason) = check_adapter_isolation(candidate, &cfg.state_dir) {
             if let Some(next) = candidates.get(idx + 1) {
                 let fb_msg = format!(
                     "Skipping {} ({reason}); falling back to {}",
@@ -870,7 +870,7 @@ fn decide_with_runner(
                 None,
             ),
         );
-        let out = runner(candidate, &prompt, work_dir);
+        let out = runner(candidate, &prompt, work_dir, &cfg.state_dir);
         if !out.ok {
             emit_event(
                 &cfg.state_dir,
@@ -977,7 +977,7 @@ fn decide_with_runner(
                 &d,
                 store,
                 "isolation_unverified",
-                "No eligible reviewer has verified read-only isolation (AGY is blocked; enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
+                "No eligible reviewer has verified read-only isolation (verify AGY with `a2review doctor --smoke`, or enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
             ));
         }
         let (status, err_msg, _diag) = last_failure.unwrap_or((
@@ -1609,6 +1609,7 @@ exit 1
             profile: &ReviewerProfile,
             _prompt: &str,
             _work_dir: &Path,
+            _state_dir: &Path,
         ) -> crate::adapters::AdapterOutput {
             if profile.id == "agy-gemini" {
                 crate::adapters::AdapterOutput {
@@ -1704,6 +1705,7 @@ exit 1
             _profile: &ReviewerProfile,
             _prompt: &str,
             _work_dir: &Path,
+            _state_dir: &Path,
         ) -> crate::adapters::AdapterOutput {
             CALLS.fetch_add(1, Ordering::SeqCst);
             crate::adapters::AdapterOutput {
@@ -1798,6 +1800,7 @@ exit 1
             profile: &ReviewerProfile,
             _prompt: &str,
             _work_dir: &Path,
+            _state_dir: &Path,
         ) -> crate::adapters::AdapterOutput {
             assert_ne!(profile.id, "agy-gemini", "AGY must never be invoked");
             CALLS.fetch_add(1, Ordering::SeqCst);
@@ -1847,6 +1850,87 @@ exit 1
         assert!(events.iter().any(|e| e.kind == EventKind::ReviewPosted));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn verified_agy_reviews_claude_authored_pr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("mock-gh");
+        let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  exit 0
+fi
+exit 1
+"#;
+        fs::write(&gh_path, script).unwrap();
+        fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let agy = crate::agy_isolation::tests::write_script(
+            bin_dir.path(),
+            &crate::agy_isolation::tests::fake_agy("obey"),
+        );
+        let (mut cfg, repo_cfg) = test_config(dir.path().to_path_buf());
+        cfg.reviewers = vec![ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: Some(agy.display().to_string()),
+            args_template: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        }];
+        crate::agy_isolation::verify(&cfg.reviewers[0], &cfg.state_dir).unwrap();
+
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new(gh_path.to_str().unwrap());
+        let pr = base_pr();
+
+        fn runner(
+            profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+            _state_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            assert_eq!(profile.id, "agy-gemini");
+            crate::adapters::AdapterOutput {
+                ok: true,
+                status: ReviewStatus::Passed,
+                text: r#"{"verdict":"PASS","findings":[],"checked_risks":["Checked change."]}"#
+                    .into(),
+                error: String::new(),
+                diagnostic: None,
+            }
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            runner,
+        )
+        .unwrap();
+        assert_eq!(report.status, ReviewStatus::Passed);
+        assert_eq!(report.reviewer_id.as_deref(), Some("agy-gemini"));
+    }
+
     #[test]
     fn skips_pr_when_only_unisolated_agy_is_eligible() {
         let dir = tempfile::tempdir().unwrap();
@@ -1869,6 +1953,7 @@ exit 1
             _profile: &ReviewerProfile,
             _prompt: &str,
             _work_dir: &Path,
+            _state_dir: &Path,
         ) -> crate::adapters::AdapterOutput {
             panic!("runner must not be called when isolation is unverified");
         }

@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AdapterKind {
     Claude,
@@ -279,9 +279,9 @@ state_dir = "~/.cache/a2review"
 
 # Reviewers are matched by model family (NOT CLI binary name).
 # Order defines priority when multiple cross-model reviewers are eligible.
-# AGY is disabled and blocked by default because its CLI cannot currently
-# verify tool-blocked read-only isolation. Enable another eligible CLI below
-# (such as gemini-cli, claude-code, or codex-cli) for live reviews.
+# AGY is disabled by default. Its reviews run with every tool denied, and it
+# is used only after `a2review doctor --smoke` has checked that the installed
+# agy obeys those rules (re-run the check after updating agy).
 [[reviewers]]
 id = "agy-gemini"
 adapter = "agy"

@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod agy_isolation;
 pub mod config;
 pub mod daemon;
 pub mod detect;

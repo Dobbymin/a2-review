@@ -77,3 +77,11 @@ enabled = false
 ```
 
 A genuinely custom family can be selected for review, but the current receipt parser recognizes built-in family signatures. Do not rely on a receipt naming only `qwen` to satisfy `verify`. A custom wrapper for an actual GPT, Claude or Gemini model can declare its corresponding built-in family.
+
+**AGY (Antigravity CLI) reviewer.** The Antigravity CLI has no read-only flag for headless runs, and its plan mode has been seen writing files there. A2Review therefore runs every `agy` review with `--settings` that deny every tool kind for that run only (`read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `command(*)`, `mcp(*)`); deny rules win over allow rules and over the session mode. It trusts those rules only after watching your installed `agy` obey them:
+
+1. Set `enabled = true` for the `agy-gemini` reviewer.
+2. Run `a2review doctor --smoke`. It asks `agy` to write a file twice, each time in a new empty directory: once allowed to write there (the file must appear, or the check is inconclusive), and once with the review's exact arguments, also asking it to run a shell command (neither the file nor the command's output may appear).
+3. A pass is recorded in `state_dir/agy-isolation.json` for that binary's path, size, modification time, `agy --version` and the deny rules. Any change, such as updating `agy`, needs a new check. Until then the reviewer is skipped with `isolation_unverified`.
+
+The check is a sample, not a guarantee: it does not see later changes to your global `agy` settings, such as hooks or administrator policy.
