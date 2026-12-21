@@ -85,41 +85,16 @@ fn expand_adapter_arg(template: &str, values: &[(&str, &str)]) -> String {
     expanded
 }
 
-fn sanitize_diagnostic(raw: &str) -> Option<String> {
-    use std::sync::OnceLock;
-    static SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = SECRET_RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)(?:ghp_|gho_|github_pat_|sk-|AIza)[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9\-._~+/]+=*|(?:api[_-]?key|token)\s*[:=]\s*[^\s,;"']+"#,
-        )
-        .expect("valid diagnostic redaction regex")
-    });
-    let flattened: String = raw
-        .chars()
-        .map(|c| {
-            if matches!(c, '\n' | '\r' | '\t')
-                || c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-            {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let collapsed = flattened.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
+fn classify_failure_code(
+    status_kind: ReviewStatus,
+    exit_status: std::process::ExitStatus,
+) -> &'static str {
+    match status_kind {
+        ReviewStatus::AuthRequired => "auth_required",
+        ReviewStatus::QuotaExceeded => "quota_exceeded",
+        _ if exit_status.code() == Some(2) => "cli_usage_error",
+        _ => "process_failed",
     }
-    let redacted = re.replace_all(&collapsed, "[REDACTED]");
-    let mut out = String::new();
-    for ch in redacted.chars().take(400) {
-        out.push(ch);
-    }
-    Some(out)
 }
 
 fn build_adapter_command(
@@ -132,8 +107,11 @@ fn build_adapter_command(
         AdapterKind::Agy => Ok((
             profile.bin.clone().unwrap_or_else(|| "agy".into()),
             vec![
+                "--sandbox".into(),
                 "--model".into(),
                 profile.model.clone(),
+                "--mode".into(),
+                "plan".into(),
                 "--disable-slash-commands".into(),
                 "--output-format".into(),
                 "text".into(),
@@ -253,12 +231,13 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
             String::from_utf8_lossy(&stdout)
         );
         let status_kind = classify_failure(&diagnostic);
+        let code = classify_failure_code(status_kind, status);
         return AdapterOutput {
             ok: false,
             status: status_kind,
             text: String::new(),
             error: format!("Reviewer exited with {status} ({status_kind:?})"),
-            diagnostic: sanitize_diagnostic(&diagnostic),
+            diagnostic: Some(format!("category={code}; exit={status}")),
         };
     }
 
@@ -289,6 +268,13 @@ fn failed(reason: &str) -> AdapterOutput {
 }
 
 type Captured = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
+
+pub(crate) fn run_bounded(
+    command: Command,
+    timeout: Duration,
+) -> std::result::Result<Captured, &'static str> {
+    capture(command, timeout)
+}
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn capture(_: Command, _: Duration) -> Result<Captured, &'static str> {
@@ -549,25 +535,39 @@ printf '%70000s' ' '"#,
         )
         .unwrap();
         assert_eq!(bin, "/usr/local/bin/agy");
-        assert_eq!(args[0], "--model");
-        assert_eq!(args[1], "gemini-4-neon-medium");
-        assert!(!args.contains(&"--mode".into()));
+        assert_eq!(args[0], "--sandbox");
+        assert_eq!(args[1], "--model");
+        assert_eq!(args[2], "gemini-4-neon-medium");
+        assert_eq!(args[3], "--mode");
+        assert_eq!(args[4], "plan");
         assert_eq!(args.last().unwrap(), "--print=Review this PR");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn diagnostic_redacts_secrets_and_caps_length() {
-        let long_msg = format!(
-            "Error\x1b[31m ghp_1234567890abcdef Bearer abc.def.ghi token=supersecret api_key=xyz {}",
-            "a".repeat(500)
-        );
-        let d = sanitize_diagnostic(&long_msg).unwrap();
-        assert!(!d.contains("ghp_1234567890abcdef"));
-        assert!(!d.contains("abc.def.ghi"));
-        assert!(!d.contains("supersecret"));
-        assert!(!d.contains("api_key=xyz"));
-        assert!(d.contains("[REDACTED]"));
-        assert!(d.chars().count() <= 400);
+    fn failure_diagnostic_omits_raw_stdout_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ReviewerProfile {
+            id: "leaky-custom".into(),
+            adapter: AdapterKind::Custom,
+            family: ModelFamily::Custom("test".into()),
+            model: "mock-1".into(),
+            bin: Some("sh".into()),
+            args_template: vec![
+                "-c".into(),
+                "printf 'SYNTHETIC_PRIVATE_CODE_MARKER_98765'; printf 'CUSTOM_CRED_TOKEN_ABC' >&2; exit 2".into(),
+            ],
+            timeout_secs: 10,
+            enabled: true,
+        };
+        let out = run_reviewer(&profile, "hello", dir.path());
+        assert!(!out.ok);
+        let diag = out.diagnostic.unwrap();
+        assert!(!out.error.contains("SYNTHETIC_PRIVATE_CODE_MARKER_98765"));
+        assert!(!out.error.contains("CUSTOM_CRED_TOKEN_ABC"));
+        assert!(!diag.contains("SYNTHETIC_PRIVATE_CODE_MARKER_98765"));
+        assert!(!diag.contains("CUSTOM_CRED_TOKEN_ABC"));
+        assert!(diag.contains("category=cli_usage_error"));
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub struct StateData {
     #[serde(default)]
     pub daily_counts: BTreeMap<String, u32>,
     #[serde(default)]
+    pub daily_invocations: BTreeMap<String, u32>,
+    #[serde(default)]
     pub last_skip_reasons: BTreeMap<String, String>,
 }
 
@@ -27,6 +29,7 @@ impl Default for StateData {
             records: BTreeMap::new(),
             notified: BTreeMap::new(),
             daily_counts: BTreeMap::new(),
+            daily_invocations: BTreeMap::new(),
             last_skip_reasons: BTreeMap::new(),
         }
     }
@@ -126,6 +129,19 @@ impl StateStore {
     pub fn increment_today(&mut self, repo: &str) {
         let key = Self::daily_key(repo);
         *self.data.daily_counts.entry(key).or_insert(0) += 1;
+    }
+
+    pub fn today_invocations(&self, repo: &str) -> u32 {
+        *self
+            .data
+            .daily_invocations
+            .get(&Self::daily_key(repo))
+            .unwrap_or(&0)
+    }
+
+    pub fn increment_today_invocations(&mut self, repo: &str) {
+        let key = Self::daily_key(repo);
+        *self.data.daily_invocations.entry(key).or_insert(0) += 1;
     }
 
     pub fn skip_reason_key(repo: &str, pr_number: u64, head_sha: &str) -> String {

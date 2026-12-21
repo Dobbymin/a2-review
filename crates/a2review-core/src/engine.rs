@@ -675,7 +675,7 @@ fn decide_with_runner(
     let reviewer = candidates[0];
     d.reviewer = Some(reviewer);
     if let Some(cap) = repo_cfg.max_reviews_per_day
-        && store.today_count(repo) >= cap
+        && store.today_invocations(repo).max(store.today_count(repo)) >= cap
     {
         let msg = format!("Daily review cap ({cap}) reached");
         if !dry_run && store.record_skip_reason(repo, pr.number, &d.head, "daily_cap") {
@@ -786,6 +786,31 @@ fn decide_with_runner(
     let mut last_failure: Option<(ReviewStatus, String, Option<String>)> = None;
     for (idx, candidate) in candidates.iter().enumerate() {
         d.reviewer = Some(candidate);
+        if let Some(cap) = repo_cfg.max_reviews_per_day
+            && store.today_invocations(repo).max(store.today_count(repo)) >= cap
+        {
+            let msg = format!(
+                "Daily review cap ({cap}) reached before invoking {}",
+                candidate.id
+            );
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::ReviewSkipped,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    Some(&candidate.id),
+                    Some("daily_cap"),
+                    &msg,
+                    None,
+                ),
+            );
+            return d.finish(store, gh, ReviewStatus::QuotaExceeded, msg);
+        }
+        store.increment_today_invocations(repo);
+        store.save()?;
         on_log(&format!(
             "  Reviewing {}#{}@{} via {} ({})",
             repo,
@@ -1519,6 +1544,8 @@ exit 1
         fs::set_permissions(&gh_path, perms).unwrap();
 
         let (mut cfg, repo_cfg) = test_config(dir.path().to_path_buf());
+        let mut repo_cfg = repo_cfg;
+        repo_cfg.max_reviews_per_day = Some(5);
         cfg.reviewers.push(ReviewerProfile {
             id: "codex-cli".into(),
             adapter: AdapterKind::Codex,
@@ -1592,5 +1619,76 @@ exit 1
         assert!(events.iter().any(|e| e.kind == EventKind::ReviewFailed));
         assert!(events.iter().any(|e| e.kind == EventKind::ReviewerFallback));
         assert!(events.iter().any(|e| e.kind == EventKind::ReviewPosted));
+        assert_eq!(store.today_invocations("owner/demo"), 2);
+        assert_eq!(store.today_count("owner/demo"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daily_invocation_cap_stops_fallback_before_extra_model_call() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("mock-gh");
+        let script = "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"diff\" ]; then\n  printf '%s\\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new'\n  exit 0\nfi\nexit 1\n";
+        fs::write(&gh_path, script).unwrap();
+        let mut perms = fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gh_path, perms).unwrap();
+
+        let (mut cfg, mut repo_cfg) = test_config(dir.path().to_path_buf());
+        repo_cfg.max_reviews_per_day = Some(1);
+        cfg.reviewers.push(ReviewerProfile {
+            id: "codex-cli".into(),
+            adapter: AdapterKind::Codex,
+            family: ModelFamily::Gpt,
+            model: "gpt-6.2-sol".into(),
+            bin: None,
+            args_template: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        });
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new(gh_path.to_str().unwrap());
+        let pr = base_pr();
+
+        fn failing_runner(
+            _profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            crate::adapters::AdapterOutput {
+                ok: false,
+                status: ReviewStatus::Failed,
+                text: String::new(),
+                error: "Reviewer exited with exit status: 1 (Failed)".into(),
+                diagnostic: Some("category=process_failed; exit=exit status: 1".into()),
+            }
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            failing_runner,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::QuotaExceeded);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(store.today_invocations("owner/demo"), 1);
+        assert_eq!(store.today_count("owner/demo"), 0);
     }
 }

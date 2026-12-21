@@ -1,11 +1,14 @@
-use crate::adapters::run_reviewer;
+use crate::adapters::{run_bounded, run_reviewer};
 use crate::config::{Config, ReviewerProfile};
 use crate::daemon::daemon_status;
 use crate::github::{AuthStatus, GhClient};
 use crate::store::ProcessLock;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,44 +36,58 @@ impl DoctorReport {
     }
 }
 
+fn safe_version_token(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let clean: String = line
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(64)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn check_reviewer(profile: &ReviewerProfile, smoke: bool) -> DoctorCheck {
+    check_reviewer_with_timeout(profile, smoke, VERSION_CHECK_TIMEOUT)
+}
+
+fn check_reviewer_with_timeout(
+    profile: &ReviewerProfile,
+    smoke: bool,
+    version_timeout: Duration,
+) -> DoctorCheck {
     let bin = profile
         .bin
         .clone()
         .unwrap_or_else(|| format!("{:?}", profile.adapter).to_lowercase());
-    let version_out = Command::new(&bin).arg("--version").output();
-    let version_detail = match version_out {
-        Ok(out) if out.status.success() => {
-            let line = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("ok")
-                .trim()
-                .to_string();
-            let err_line = if line.is_empty() {
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("ok")
-                    .trim()
-                    .to_string()
-            } else {
-                line
-            };
-            format!("bin={bin} ({err_line})")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let version_detail = match run_bounded(cmd, version_timeout) {
+        Ok((status, stdout, stderr)) if status.success() => {
+            let token = safe_version_token(&stdout)
+                .or_else(|| safe_version_token(&stderr))
+                .unwrap_or_else(|| "ok".into());
+            format!("bin={bin} ({token})")
         }
-        Ok(out) => {
+        Ok((status, _, _)) => {
             return DoctorCheck {
                 name: format!("reviewer:{}", profile.id),
                 status: CheckSeverity::Fail,
-                detail: format!("{bin} --version exited with {}", out.status),
+                detail: format!("{bin} --version exited with {status}"),
             };
         }
-        Err(e) => {
+        Err(reason) => {
             return DoctorCheck {
                 name: format!("reviewer:{}", profile.id),
                 status: CheckSeverity::Fail,
-                detail: format!("cannot execute {bin}: {e}"),
+                detail: format!("{bin} --version failed: {reason}"),
             };
         }
     };
@@ -238,4 +255,54 @@ pub fn run_doctor(config_path: &Path, smoke: bool) -> DoctorReport {
     }
 
     DoctorReport { checks }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::config::AdapterKind;
+    use crate::model::ModelFamily;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mock_profile(bin: &Path) -> ReviewerProfile {
+        ReviewerProfile {
+            id: "mock".into(),
+            adapter: AdapterKind::Custom,
+            family: ModelFamily::Custom("test".into()),
+            model: "mock-1".into(),
+            bin: Some(bin.display().to_string()),
+            args_template: vec![],
+            timeout_secs: 5,
+            enabled: true,
+        }
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[test]
+    fn version_check_times_out_for_stalled_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_script(dir.path(), "slow-cli", "#!/bin/sh\nsleep 10\n");
+        let check =
+            check_reviewer_with_timeout(&mock_profile(&bin), false, Duration::from_millis(300));
+        assert_eq!(check.status, CheckSeverity::Fail);
+        assert!(check.detail.contains("timed out"), "{}", check.detail);
+    }
+
+    #[test]
+    fn version_check_rejects_oversized_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_script(dir.path(), "loud-cli", "#!/bin/sh\nprintf '%70000s' ' '\n");
+        let check = check_reviewer_with_timeout(&mock_profile(&bin), false, Duration::from_secs(5));
+        assert_eq!(check.status, CheckSeverity::Fail);
+        assert!(check.detail.contains("output limit"), "{}", check.detail);
+    }
 }
