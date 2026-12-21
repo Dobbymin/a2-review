@@ -226,15 +226,11 @@ impl Config {
                 "reviewer pairs must name two distinct valid families".into(),
             ));
         }
-        if self
-            .model_aliases
-            .iter()
-            .any(|(alias, family)| {
-                alias.trim().is_empty()
-                    || alias.chars().any(char::is_control)
-                    || !valid_reviewer_family(family)
-            })
-        {
+        if self.model_aliases.iter().any(|(alias, family)| {
+            alias.trim().is_empty()
+                || alias.chars().any(char::is_control)
+                || !valid_reviewer_family(family)
+        }) {
             return Err(A2ReviewError::Config(
                 "model_aliases keys must be non-empty without control characters, and values must be valid families".into(),
             ));

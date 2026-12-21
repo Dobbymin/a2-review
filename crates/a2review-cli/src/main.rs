@@ -253,11 +253,13 @@ fn run_watch_loop(
                 log_line(msg);
             }
         };
-        let reports = poll_once_with_options(&cfg, repo, None, opts, &mut logger)
-            .map_err(|e| {
-                let _ = append_event(&cfg.state_dir, &EventEntry::new(EventKind::PollError, e.to_string()));
-                e.to_string()
-            })?;
+        let reports = poll_once_with_options(&cfg, repo, None, opts, &mut logger).map_err(|e| {
+            let _ = append_event(
+                &cfg.state_dir,
+                &EventEntry::new(EventKind::PollError, e.to_string()),
+            );
+            e.to_string()
+        })?;
         if as_json {
             println!(
                 "{}",

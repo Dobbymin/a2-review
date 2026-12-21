@@ -133,7 +133,13 @@ impl StateStore {
     }
 
     /// Returns true if the skip reason is new or changed (should emit an event).
-    pub fn record_skip_reason(&mut self, repo: &str, pr_number: u64, head_sha: &str, reason: &str) -> bool {
+    pub fn record_skip_reason(
+        &mut self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+        reason: &str,
+    ) -> bool {
         let key = Self::skip_reason_key(repo, pr_number, head_sha);
         if self.data.last_skip_reasons.get(&key).map(String::as_str) == Some(reason) {
             return false;

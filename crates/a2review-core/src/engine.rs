@@ -589,7 +589,10 @@ fn decide_with_runner(
     }
     let existing_review = has_valid_cross_review_for_sha(&pr.comments, &d.head);
     // Gated policies must not be bypassed by an existing, ungated comment.
-    if !worktree && !opts.force && let Some(verdict) = existing_review {
+    if !worktree
+        && !opts.force
+        && let Some(verdict) = existing_review
+    {
         let mut rep = record_skip(
             &d,
             store,
@@ -752,7 +755,12 @@ fn decide_with_runner(
             }
         }
     } else {
-        on_log(&format!("Detected {}#{}@{} — fetching diff", repo, pr.number, &d.head[..7]));
+        on_log(&format!(
+            "Detected {}#{}@{} — fetching diff",
+            repo,
+            pr.number,
+            &d.head[..7]
+        ));
         gh.fetch_pr_diff(repo, pr.number, cfg.max_diff_chars)?
     };
     let reviewed = crate::diff_paths::reviewed_paths(&diff);
@@ -902,12 +910,14 @@ fn decide_with_runner(
     }
 
     let Some((reviewer, structured)) = chosen else {
-        let (status, err_msg, _diag) = last_failure
-            .unwrap_or((ReviewStatus::Failed, "No eligible reviewer succeeded".into(), None));
+        let (status, err_msg, _diag) = last_failure.unwrap_or((
+            ReviewStatus::Failed,
+            "No eligible reviewer succeeded".into(),
+            None,
+        ));
         if next_retry_count >= cfg.max_failure_retries {
-            let human_msg = format!(
-                "All reviewers failed after {next_retry_count} retries: {err_msg}"
-            );
+            let human_msg =
+                format!("All reviewers failed after {next_retry_count} retries: {err_msg}");
             emit_event(
                 &cfg.state_dir,
                 false,
@@ -1073,9 +1083,8 @@ pub fn poll_once_with_options(
             on_log(&format!("{}: {} open PR(s)", repo_cfg.repo, prs.len()));
         }
         for pr in prs {
-            let rep = review_single_pr_with_options(
-                cfg, repo_cfg, &pr, &gh, &mut store, opts, on_log,
-            )?;
+            let rep =
+                review_single_pr_with_options(cfg, repo_cfg, &pr, &gh, &mut store, opts, on_log)?;
             reports.push(rep);
         }
     }
@@ -1567,7 +1576,10 @@ exit 1
 
         assert_eq!(report.status, ReviewStatus::Passed);
         assert_eq!(report.reviewer_id.as_deref(), Some("codex-cli"));
-        assert!(logs.iter().any(|l| l.contains("Falling back from agy-gemini to codex-cli")));
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("Falling back from agy-gemini to codex-cli"))
+        );
 
         let events = crate::events::read_events(
             dir.path(),

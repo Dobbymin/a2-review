@@ -208,12 +208,16 @@ impl State {
                 self.tab = ActiveTab::Logs;
                 return Action::ReloadLogs;
             }
-            KeyCode::Char('e') if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press => {
+            KeyCode::Char('e')
+                if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press =>
+            {
                 self.logs_errors_only = !self.logs_errors_only;
                 self.log_scroll = 0;
                 return Action::ReloadLogs;
             }
-            KeyCode::Char('r') if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press => {
+            KeyCode::Char('r')
+                if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press =>
+            {
                 return Action::ReloadLogs;
             }
             KeyCode::Char('j') | KeyCode::Down

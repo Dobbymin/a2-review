@@ -167,7 +167,9 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
         }
         let max_h = usize::from(stream.height.saturating_sub(2));
         let visible = if state.lines.is_empty() {
-            vec![Line::raw("대기 중 — 리뷰 감지 시에만 진행 내역을 표시합니다.")]
+            vec![Line::raw(
+                "대기 중 — 리뷰 감지 시에만 진행 내역을 표시합니다.",
+            )]
         } else {
             state
                 .lines

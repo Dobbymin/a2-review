@@ -64,7 +64,9 @@ impl EventEntry {
             | EventKind::LockBusy => true,
             EventKind::ReviewSkipped => matches!(
                 self.reason_code.as_deref(),
-                Some("impl_unknown" | "same_family" | "no_eligible" | "daily_cap" | "retry_cooldown")
+                Some(
+                    "impl_unknown" | "same_family" | "no_eligible" | "daily_cap" | "retry_cooldown"
+                )
             ),
             _ => false,
         }
@@ -98,11 +100,7 @@ pub fn append_event(state_dir: &Path, entry: &EventEntry) -> Result<()> {
     append_event_with_limit(state_dir, entry, MAX_EVENTS_BYTES)
 }
 
-pub fn append_event_with_limit(
-    state_dir: &Path,
-    entry: &EventEntry,
-    max_bytes: u64,
-) -> Result<()> {
+pub fn append_event_with_limit(state_dir: &Path, entry: &EventEntry, max_bytes: u64) -> Result<()> {
     fs::create_dir_all(state_dir)?;
     let path = events_path(state_dir);
     rotate_if_needed(&path, max_bytes)?;
@@ -122,10 +120,7 @@ pub fn append_event_with_limit(
 
 pub fn read_events(state_dir: &Path, filter: &EventFilter) -> Result<Vec<EventEntry>> {
     let mut out = Vec::new();
-    for file in [
-        state_dir.join(EVENTS_ROTATED_FILE),
-        events_path(state_dir),
-    ] {
+    for file in [state_dir.join(EVENTS_ROTATED_FILE), events_path(state_dir)] {
         if !file.exists() {
             continue;
         }
@@ -203,7 +198,14 @@ mod tests {
             .unwrap();
         writeln!(f, "{{not json").unwrap();
 
-        let all = read_events(dir.path(), &EventFilter { limit: 10, ..Default::default() }).unwrap();
+        let all = read_events(
+            dir.path(),
+            &EventFilter {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(all.len(), 4);
         assert_eq!(all[0].kind, EventKind::ReviewFailed);
 
@@ -219,7 +221,10 @@ mod tests {
         .unwrap();
         assert_eq!(errs.len(), 2);
         assert!(errs.iter().any(|e| e.kind == EventKind::ReviewFailed));
-        assert!(errs.iter().any(|e| e.reason_code.as_deref() == Some("impl_unknown")));
+        assert!(
+            errs.iter()
+                .any(|e| e.reason_code.as_deref() == Some("impl_unknown"))
+        );
         assert!(dir.path().join(EVENTS_ROTATED_FILE).exists());
     }
 }

@@ -725,15 +725,15 @@ mod tests {
         aliases.insert("우사기닷".into(), ModelFamily::Gpt);
 
         let mut pr = sample_pr();
-        pr.body = "변경 사항 요약\n\n구현 모델: 우사기닷\n\nClaude Code 자동 수집은 남았습니다.".into();
+        pr.body =
+            "변경 사항 요약\n\n구현 모델: 우사기닷\n\nClaude Code 자동 수집은 남았습니다.".into();
         let det = detect_impl_families_with_aliases(&pr, &aliases);
         assert_eq!(det.source, "pr_body_header");
         assert!(det.families.contains(&ModelFamily::Gpt));
         assert!(!det.families.contains(&ModelFamily::Claude));
 
         let mut unknown_pr = sample_pr();
-        unknown_pr.body =
-            "구현 모델: 미지모델\n\nClaude Code 자동 수집은 남았습니다.".into();
+        unknown_pr.body = "구현 모델: 미지모델\n\nClaude Code 자동 수집은 남았습니다.".into();
         let unknown_det = detect_impl_families_with_aliases(&unknown_pr, &aliases);
         assert_eq!(unknown_det.source, "pr_body_header_unknown");
         assert!(unknown_det.families.is_empty());
