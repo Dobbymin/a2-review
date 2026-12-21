@@ -62,7 +62,11 @@ mod unix {
         pub(crate) fn start_update(config: &Path) -> Result<Self, String> {
             let mut command =
                 std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-            command.arg("--config").arg(config).arg("update");
+            command
+                .arg("--config")
+                .arg(config)
+                .arg("update")
+                .env("A2REVIEW_TUI_UPDATE", "1");
             // The update may already be checking a replaced executable. Let it
             // finish or roll back if its dashboard is killed or panics.
             Self::spawn_capture(command, None, false)

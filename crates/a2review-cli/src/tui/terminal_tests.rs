@@ -151,3 +151,45 @@ fn panic_restores_terminal_without_screen_drop() {
         );
     }
 }
+
+#[test]
+fn updater_failure_leaves_diagnostic_visible_and_identifies_only_rejected_binary() {
+    use super::{Capture, Dashboard, State};
+    use std::path::Path;
+
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf 'A2REVIEW_REJECTED_UPDATE=42:7\nrollback could not be completed\n' >&2; exit 1",
+    ]);
+    let mut app = Dashboard {
+        path: Path::new("unused"),
+        state: State::default(),
+        capture: None,
+        updater: Some(Capture::spawn(command, None).unwrap()),
+        rejected_update: None,
+        capture_kind: None,
+        deferred_capture: None,
+        pending: None,
+        onboard: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.updater.is_some() {
+        app.poll_update();
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(app.rejected_update.as_deref(), Some("42:7"));
+    assert!(
+        !app.state
+            .lines
+            .iter()
+            .any(|line| line.contains("A2REVIEW_REJECTED_UPDATE"))
+    );
+    assert!(
+        app.state.status.contains("rollback could not be completed"),
+        "{}",
+        app.state.status
+    );
+}

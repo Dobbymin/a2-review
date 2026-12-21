@@ -660,7 +660,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(io::stderr().lock(), "error: {err}");
             ExitCode::FAILURE
         }
     }

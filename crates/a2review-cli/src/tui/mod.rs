@@ -159,6 +159,7 @@ struct Dashboard<'a> {
     state: State,
     capture: Option<Capture>,
     updater: Option<Capture>,
+    rejected_update: Option<String>,
     capture_kind: Option<CaptureKind>,
     deferred_capture: Option<CaptureKind>,
     pending: Option<Pending>,
@@ -326,9 +327,16 @@ impl Dashboard<'_> {
             done => {
                 self.capture = None;
                 self.capture_kind = None;
-                match done {
-                    Ok(_) => self.message("스트림이 종료되었습니다."),
-                    Err(e) => self.message(&e),
+                let status = match done {
+                    Ok(_) => "스트림이 종료되었습니다.".into(),
+                    Err(error) => error,
+                };
+                if self.updater.is_some() || self.rejected_update.is_some() {
+                    // Do not obscure the update outcome when the old watch
+                    // notices replacement and closes its own stream.
+                    self.state.push_line(&status);
+                } else {
+                    self.message(&status);
                 }
             }
         }
@@ -351,12 +359,26 @@ impl Dashboard<'_> {
         let result = updater.poll(&mut stdout, &mut stderr);
         let changed = !stdout.is_empty() || !stderr.is_empty() || !matches!(result, Ok(false));
         for line in stdout.into_iter().chain(stderr) {
-            self.message(&line);
+            if let Some(generation) =
+                line.strip_prefix(crate::update_runtime::REJECTED_UPDATE_PREFIX)
+                && let Some((device, inode)) = generation.split_once(':')
+                && device.parse::<u64>().is_ok()
+                && inode.parse::<u64>().is_ok()
+            {
+                self.rejected_update = Some(generation.into());
+            } else {
+                self.message(&line);
+            }
         }
         if !matches!(result, Ok(false)) {
             self.updater = None;
             if let Err(error) = result {
-                self.message(&format!("업데이트 실패: {error}"));
+                let detail = self.state.status.trim();
+                if detail.is_empty() || detail == "업데이트를 확인합니다." {
+                    self.message(&format!("업데이트 실패: {error}"));
+                } else {
+                    self.message(&format!("업데이트 실패: {detail}"));
+                }
             }
         }
         changed
@@ -419,6 +441,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         state: State::default(),
         capture: None,
         updater: None,
+        rejected_update: None,
         capture_kind: None,
         deferred_capture: None,
         pending: None,
@@ -449,12 +472,13 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     while !shutdown_requested() {
         draw |= app.poll_probe(&binary);
         draw |= app.poll_update();
-        if binary.replaced() {
+        if let Some(replacement) = binary.replacement_generation() {
             resume_after_update = app
                 .deferred_capture
                 .or(app.capture_kind)
                 .or(resume_after_update);
-            if binary.ready_replacement()
+            if app.rejected_update.as_deref() != Some(&replacement)
+                && binary.ready_replacement()
                 && app.pending.is_none()
                 && app.updater.is_none()
                 && matches!(app.capture_kind, None | Some(CaptureKind::Logs))
@@ -558,8 +582,8 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     // On a terminal shutdown, give the updater a brief opportunity to finish
     // and keep draining the watch pipe while it releases its review lock.
     // A longer update may complete independently of this dashboard.
+    screen.leave().map_err(err)?;
     if shutdown_requested() && app.updater.is_some() {
-        screen.leave().map_err(err)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while app.updater.is_some() && std::time::Instant::now() < deadline {
             app.poll_update();
@@ -568,6 +592,5 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         }
     }
     drop(app);
-    screen.leave().map_err(err)?;
     Ok(ExitCode::SUCCESS)
 }
