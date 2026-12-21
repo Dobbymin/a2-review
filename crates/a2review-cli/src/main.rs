@@ -1,14 +1,17 @@
-use a2review_core::config::{Config, default_config_path, default_config_toml, home_dir};
+mod menu;
+mod repos;
+mod stream;
+
+use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
 use a2review_core::engine::{poll_once_with_log, verify_pr};
 use a2review_core::github::GhClient;
 use a2review_core::store::StateStore;
 use chrono::Local;
 use clap::{Parser, Subcommand};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +33,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Manage authentication via the GitHub CLI (no token is stored by A2Review)
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Manage connected GitHub repositories without rewriting unrelated settings
+    Repo {
+        #[command(subcommand)]
+        action: repos::RepoAction,
+    },
     /// Create a starter config.toml
     Init {
         #[arg(long)]
@@ -83,6 +96,16 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum AuthAction {
+    /// Show the active github.com account
+    Status,
+    /// Open the browser login flow with gh
+    Login,
+    /// Log out of github.com through gh (also affects other gh clients)
+    Logout,
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     Install {
         #[arg(long)]
@@ -110,21 +133,23 @@ fn resolve_repo(cfg: &Config, repo_arg: Option<&str>) -> std::result::Result<Str
 }
 
 fn run_watch_loop(
-    cfg: &Config,
+    cfg_path: &Path,
     once: bool,
-    poll_secs: u64,
+    interval_override: Option<u64>,
     repo: Option<&str>,
     dry_run: bool,
     as_json: bool,
 ) -> std::result::Result<ExitCode, String> {
+    let load = || Config::load(cfg_path).map_err(|e| e.to_string());
+    let mut cfg = load()?;
     if once {
         let mut logger = |msg: &str| {
             if !as_json {
                 log_line(msg);
             }
         };
-        let reports =
-            poll_once_with_log(cfg, repo, None, dry_run, &mut logger).map_err(|e| e.to_string())?;
+        let reports = poll_once_with_log(&cfg, repo, None, dry_run, &mut logger)
+            .map_err(|e| e.to_string())?;
         if as_json {
             println!(
                 "{}",
@@ -134,17 +159,20 @@ fn run_watch_loop(
         return Ok(ExitCode::SUCCESS);
     }
 
+    let poll_interval = |cfg: &Config| interval_override.unwrap_or(cfg.poll_interval_secs).max(5);
     log_line(&format!(
         "Foreground watch started (interval={}s, dry_run={}) — Ctrl+C to stop",
-        poll_secs, dry_run
+        poll_interval(&cfg),
+        dry_run
     ));
     loop {
+        let poll_secs = poll_interval(&cfg);
         let mut logger = |msg: &str| {
             if !as_json {
                 log_line(msg);
             }
         };
-        match poll_once_with_log(cfg, repo, None, dry_run, &mut logger) {
+        match poll_once_with_log(&cfg, repo, None, dry_run, &mut logger) {
             Ok(reports) => {
                 if as_json {
                     println!(
@@ -158,103 +186,9 @@ fn run_watch_loop(
             Err(e) => log_line(&format!("poll error: {e}")),
         }
         thread::sleep(Duration::from_secs(poll_secs));
-    }
-}
-
-fn run_interactive(cfg_path: &Path) -> std::result::Result<ExitCode, String> {
-    if !cfg_path.exists() {
-        println!(
-            "A2Review — 설정 파일이 아직 없습니다: {}",
-            cfg_path.display()
-        );
-        println!("먼저 `a2review init --repo owner/repo`를 실행하세요.");
-        return Ok(ExitCode::FAILURE);
-    }
-
-    let cfg = Config::load(cfg_path).map_err(|e| e.to_string())?;
-    let enabled_repos: Vec<&str> = cfg
-        .repos
-        .iter()
-        .filter(|r| r.enabled)
-        .map(|r| r.repo.as_str())
-        .collect();
-    let enabled_reviewers: Vec<String> = cfg
-        .reviewers
-        .iter()
-        .filter(|r| r.enabled)
-        .map(|r| format!("{}({})", r.id, r.family))
-        .collect();
-    let d_status = daemon_status()
-        .unwrap_or_else(|_| "unknown".into())
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .to_string();
-
-    println!("=== A2Review (Auto to Review & AI to Review) ===");
-    println!("Repos    : {}", enabled_repos.join(", "));
-    println!("Reviewers: {}", enabled_reviewers.join(", "));
-    println!("Daemon   : {d_status}");
-    println!();
-    println!("실행 모드를 선택하세요:");
-    println!("  1) Foreground Watch  — 터미널 실행 중 실시간 감시 + 진행 로그");
-    println!("  2) Background Daemon — OS 데몬 등록/실행 + 로그 스트림 보기");
-    println!("  3) One-shot Review   — 열린 PR 1회 점검·리뷰");
-    println!("  4) Dry-run Check     — 실행 없이 매칭 결과만 미리보기");
-    println!("  5) Daemon Stop       — 백그라운드 데몬 중지·해제");
-    println!("  q) 종료");
-    print!("선택 [1]: ");
-    let _ = io::stdout().flush();
-
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .map_err(|e| e.to_string())?;
-    let choice = input.trim();
-
-    match choice {
-        "" | "1" => run_watch_loop(
-            &cfg,
-            false,
-            cfg.poll_interval_secs.max(5),
-            None,
-            false,
-            false,
-        ),
-        "2" => {
-            let bin = std::env::current_exe().map_err(|e| e.to_string())?;
-            let msg = install_daemon(&bin, cfg_path, cfg.poll_interval_secs.max(15))
-                .map_err(|e| e.to_string())?;
-            log_line(&msg);
-            if cfg!(target_os = "macos") {
-                let log_path = home_dir().join("Library").join("Logs").join("a2review.log");
-                log_line(&format!(
-                    "Streaming {} (Ctrl+C to detach; daemon keeps running)...",
-                    log_path.display()
-                ));
-                let _ = Command::new("tail")
-                    .args(["-n", "20", "-f"])
-                    .arg(&log_path)
-                    .status();
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        "3" => run_watch_loop(
-            &cfg,
-            true,
-            cfg.poll_interval_secs.max(5),
-            None,
-            false,
-            false,
-        ),
-        "4" => run_watch_loop(&cfg, true, cfg.poll_interval_secs.max(5), None, true, false),
-        "5" => {
-            let msg = uninstall_daemon().map_err(|e| e.to_string())?;
-            log_line(&msg);
-            Ok(ExitCode::SUCCESS)
-        }
-        "q" | "Q" => Ok(ExitCode::SUCCESS),
-        other => Err(format!("알 수 없는 선택: {other}")),
+        // Never reuse stale repository permissions for the next tick. An
+        // invalid, unreadable or deleted config stops the watch without polling.
+        cfg = load()?;
     }
 }
 
@@ -263,29 +197,19 @@ fn run() -> std::result::Result<ExitCode, String> {
     let cfg_path = cli.config.unwrap_or_else(default_config_path);
 
     let Some(command) = cli.command else {
-        return run_interactive(&cfg_path);
+        return menu::run_interactive(&cfg_path);
     };
 
     match command {
+        Commands::Auth { action } => menu::auth_command(&cfg_path, action),
+        Commands::Repo { action } => repos::run(&cfg_path, action).map(|()| ExitCode::SUCCESS),
         Commands::Init {
             repo,
             local_path,
             force,
         } => {
-            if cfg_path.exists() && !force {
-                return Err(format!(
-                    "{} already exists (pass --force to overwrite)",
-                    cfg_path.display()
-                ));
-            }
-            if let Some(parent) = cfg_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(
-                &cfg_path,
-                default_config_toml(repo.as_deref(), local_path.as_deref()),
-            )
-            .map_err(|e| e.to_string())?;
+            init_config(&cfg_path, repo.as_deref(), local_path.as_deref(), force)
+                .map_err(|e| e.to_string())?;
             println!("Created {}", cfg_path.display());
             Ok(ExitCode::SUCCESS)
         }
@@ -319,11 +243,7 @@ fn run() -> std::result::Result<ExitCode, String> {
             repo,
             dry_run,
             json,
-        } => {
-            let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
-            let poll_secs = interval.unwrap_or(cfg.poll_interval_secs).max(5);
-            run_watch_loop(&cfg, once, poll_secs, repo.as_deref(), dry_run, json)
-        }
+        } => run_watch_loop(&cfg_path, once, interval, repo.as_deref(), dry_run, json),
         Commands::Daemon { action } => match action {
             DaemonAction::Install { interval } => {
                 let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
