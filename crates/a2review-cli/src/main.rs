@@ -5,7 +5,9 @@ mod tui;
 
 use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
-use a2review_core::engine::{poll_once_with_log, verify_with_config};
+use a2review_core::doctor::{CheckSeverity, run_doctor};
+use a2review_core::engine::{ReviewOptions, poll_once_with_options, verify_with_config};
+use a2review_core::events::{EventEntry, EventFilter, EventKind, append_event, read_events};
 use a2review_core::github::GhClient;
 use a2review_core::model::{GateStatus, ReviewActionReport, ReviewStatus};
 use a2review_core::store::StateStore;
@@ -76,6 +78,8 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
+        force: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Watch configured repos in foreground (runs while terminal is open) or --once
@@ -88,6 +92,28 @@ enum Commands {
         repo: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        verbose: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect structured review/skip/error events from events.jsonl
+    Logs {
+        #[arg(long)]
+        errors_only: bool,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnose config, GitHub CLI, reviewer binaries, state dir, lock, and daemon
+    Doctor {
+        #[arg(long)]
+        smoke: bool,
         #[arg(long)]
         json: bool,
     },
@@ -165,8 +191,11 @@ fn review_summary(
     format!("[{status}] gate={gate} cross={cross} round={round} findings={findings}")
 }
 
-fn log_review_reports(reports: &[ReviewActionReport]) {
+fn log_review_reports(reports: &[ReviewActionReport], verbose: bool) {
     for report in reports {
+        if !verbose && report.status == ReviewStatus::Skipped {
+            continue;
+        }
         let warning = matches!(
             report.status,
             ReviewStatus::SameFamilyBlocked
@@ -208,25 +237,36 @@ fn run_watch_loop(
     interval_override: Option<u64>,
     repo: Option<&str>,
     dry_run: bool,
+    verbose: bool,
     as_json: bool,
 ) -> std::result::Result<ExitCode, String> {
     let load = || Config::load(cfg_path).map_err(|e| e.to_string());
     let mut cfg = load()?;
+    let opts = ReviewOptions {
+        dry_run,
+        force: false,
+        verbose,
+    };
     if once {
         let mut logger = |msg: &str| {
             if !as_json {
                 log_line(msg);
             }
         };
-        let reports = poll_once_with_log(&cfg, repo, None, dry_run, &mut logger)
-            .map_err(|e| e.to_string())?;
+        let reports = poll_once_with_options(&cfg, repo, None, opts, &mut logger).map_err(|e| {
+            let _ = append_event(
+                &cfg.state_dir,
+                &EventEntry::new(EventKind::PollError, e.to_string()),
+            );
+            e.to_string()
+        })?;
         if as_json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
             );
         } else {
-            log_review_reports(&reports);
+            log_review_reports(&reports, verbose);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -249,7 +289,7 @@ fn run_watch_loop(
                 log_line(msg);
             }
         };
-        match poll_once_with_log(&cfg, repo, None, dry_run, &mut logger) {
+        match poll_once_with_options(&cfg, repo, None, opts, &mut logger) {
             Ok(reports) => {
                 if as_json {
                     println!(
@@ -257,12 +297,23 @@ fn run_watch_loop(
                         serde_json::to_string(&reports).unwrap_or_else(|_| "[]".into())
                     );
                 } else {
-                    log_review_reports(&reports);
-                    log_line(&format!("next check in {}s...", poll_secs));
+                    log_review_reports(&reports, verbose);
+                    if verbose {
+                        log_line(&format!("next check in {}s...", poll_secs));
+                    }
                 }
             }
-            Err(e) if as_json => eprintln!("poll error: {e}"),
-            Err(e) => log_line(&format!("poll error: {e}")),
+            Err(e) => {
+                let _ = append_event(
+                    &cfg.state_dir,
+                    &EventEntry::new(EventKind::PollError, e.to_string()),
+                );
+                if as_json {
+                    eprintln!("poll error: {e}");
+                } else {
+                    log_line(&format!("poll error: {e}"));
+                }
+            }
         }
         thread::sleep(Duration::from_secs(poll_secs));
         // Never reuse stale repository permissions for the next tick. An
@@ -281,13 +332,18 @@ fn run() -> std::result::Result<ExitCode, String> {
         (None, false) => return menu::run_interactive(&cfg_path),
         (
             Some(Commands::Review {
-                pr, repo, dry_run, ..
+                pr,
+                repo,
+                dry_run,
+                force,
+                ..
             }),
             true,
         ) => Commands::Review {
             pr,
             repo,
             dry_run,
+            force,
             json: true,
         },
         (
@@ -296,6 +352,7 @@ fn run() -> std::result::Result<ExitCode, String> {
                 interval,
                 repo,
                 dry_run,
+                verbose,
                 ..
             }),
             true,
@@ -304,10 +361,30 @@ fn run() -> std::result::Result<ExitCode, String> {
             interval,
             repo,
             dry_run,
+            verbose,
             json: true,
         },
+        (
+            Some(Commands::Logs {
+                errors_only,
+                repo,
+                pr,
+                limit,
+                ..
+            }),
+            true,
+        ) => Commands::Logs {
+            errors_only,
+            repo,
+            pr,
+            limit,
+            json: true,
+        },
+        (Some(Commands::Doctor { smoke, .. }), true) => Commands::Doctor { smoke, json: true },
         (Some(Commands::Status { .. }), true) => Commands::Status { json: true },
-        (Some(_), true) => return Err("--json is supported for status, review, and watch".into()),
+        (Some(_), true) => {
+            return Err("--json is supported for status, review, watch, logs, and doctor".into());
+        }
         (Some(command), false) => command,
     };
 
@@ -333,6 +410,7 @@ fn run() -> std::result::Result<ExitCode, String> {
             pr,
             repo,
             dry_run,
+            force,
             json,
         } => {
             let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
@@ -342,16 +420,25 @@ fn run() -> std::result::Result<ExitCode, String> {
                     log_line(msg);
                 }
             };
-            let reports =
-                poll_once_with_log(&cfg, Some(&target_repo), Some(pr), dry_run, &mut logger)
-                    .map_err(|e| e.to_string())?;
+            let reports = poll_once_with_options(
+                &cfg,
+                Some(&target_repo),
+                Some(pr),
+                ReviewOptions {
+                    dry_run,
+                    force,
+                    verbose: true,
+                },
+                &mut logger,
+            )
+            .map_err(|e| e.to_string())?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
                 );
             } else {
-                log_review_reports(&reports);
+                log_review_reports(&reports, true);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -360,8 +447,94 @@ fn run() -> std::result::Result<ExitCode, String> {
             interval,
             repo,
             dry_run,
+            verbose,
             json,
-        } => run_watch_loop(&cfg_path, once, interval, repo.as_deref(), dry_run, json),
+        } => run_watch_loop(
+            &cfg_path,
+            once,
+            interval,
+            repo.as_deref(),
+            dry_run,
+            verbose,
+            json,
+        ),
+        Commands::Logs {
+            errors_only,
+            repo,
+            pr,
+            limit,
+            json,
+        } => {
+            let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
+            let entries = read_events(
+                &cfg.state_dir,
+                &EventFilter {
+                    errors_only,
+                    repo,
+                    pr_number: pr,
+                    limit,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into())
+                );
+            } else if entries.is_empty() {
+                println!("No matching events.");
+            } else {
+                for e in entries {
+                    let ts = e.timestamp.with_timezone(&Local).format("%m-%d %H:%M:%S");
+                    let target = match (e.repo.as_deref(), e.pr_number, e.head_sha.as_deref()) {
+                        (Some(r), Some(n), Some(sha)) => {
+                            format!(" {r}#{n}@{}", sha.chars().take(7).collect::<String>())
+                        }
+                        (Some(r), Some(n), None) => format!(" {r}#{n}"),
+                        (Some(r), None, _) => format!(" {r}"),
+                        _ => String::new(),
+                    };
+                    let reason = e
+                        .reason_code
+                        .as_deref()
+                        .map(|c| format!(" [{c}]"))
+                        .unwrap_or_default();
+                    let rev = e
+                        .reviewer_id
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    println!("[{ts}] {:?}{reason}{target}{rev} — {}", e.kind, e.message);
+                    if let Some(diag) = e.diagnostic {
+                        println!("    diag: {diag}");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Doctor { smoke, json } => {
+            let report = run_doctor(&cfg_path, smoke);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                for c in &report.checks {
+                    let tag = match c.status {
+                        CheckSeverity::Ok => "OK",
+                        CheckSeverity::Warn => "WARN",
+                        CheckSeverity::Fail => "FAIL",
+                    };
+                    println!("[{tag:4}] {}: {}", c.name, c.detail);
+                }
+            }
+            Ok(if report.has_failure() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
         Commands::Daemon { action } => match action {
             DaemonAction::Install { interval } => {
                 let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;

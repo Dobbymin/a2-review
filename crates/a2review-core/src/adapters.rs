@@ -11,6 +11,7 @@ pub struct AdapterOutput {
     pub status: ReviewStatus,
     pub text: String,
     pub error: String,
+    pub diagnostic: Option<String>,
 }
 
 pub fn build_review_prompt(input: &ReviewInput, _context_mode: ContextMode) -> String {
@@ -84,27 +85,29 @@ fn expand_adapter_arg(template: &str, values: &[(&str, &str)]) -> String {
     expanded
 }
 
-pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
-    let prompt_file = match tempfile::NamedTempFile::new().and_then(|mut file| {
-        file.write_all(prompt.as_bytes())?;
-        Ok(file)
-    }) {
-        Ok(file) => file,
-        Err(e) => {
-            return AdapterOutput {
-                ok: false,
-                status: ReviewStatus::Failed,
-                text: String::new(),
-                error: format!("failed to prepare prompt file: {e}"),
-            };
-        }
-    };
+fn classify_failure_code(
+    status_kind: ReviewStatus,
+    exit_status: std::process::ExitStatus,
+) -> &'static str {
+    match status_kind {
+        ReviewStatus::AuthRequired => "auth_required",
+        ReviewStatus::QuotaExceeded => "quota_exceeded",
+        _ if exit_status.code() == Some(2) => "cli_usage_error",
+        _ => "process_failed",
+    }
+}
 
-    let (bin, args): (String, Vec<String>) = match profile.adapter {
-        AdapterKind::Agy => (
+fn build_adapter_command(
+    profile: &ReviewerProfile,
+    prompt: &str,
+    prompt_file_path: &Path,
+    work_dir: &Path,
+) -> std::result::Result<(String, Vec<String>), String> {
+    match profile.adapter {
+        AdapterKind::Agy => Ok((
             profile.bin.clone().unwrap_or_else(|| "agy".into()),
             vec![
-                "--print".into(),
+                "--sandbox".into(),
                 "--model".into(),
                 profile.model.clone(),
                 "--mode".into(),
@@ -114,10 +117,10 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "text".into(),
                 "--print-timeout".into(),
                 format!("{}s", profile.timeout_secs),
-                prompt.to_string(),
+                format!("--print={prompt}"),
             ],
-        ),
-        AdapterKind::Gemini => (
+        )),
+        AdapterKind::Gemini => Ok((
             profile.bin.clone().unwrap_or_else(|| "gemini".into()),
             vec![
                 "-m".into(),
@@ -127,8 +130,8 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "-p".into(),
                 prompt.to_string(),
             ],
-        ),
-        AdapterKind::Claude => (
+        )),
+        AdapterKind::Claude => Ok((
             profile.bin.clone().unwrap_or_else(|| "claude".into()),
             vec![
                 "-p".into(),
@@ -138,8 +141,8 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "--permission-mode".into(),
                 "plan".into(),
             ],
-        ),
-        AdapterKind::Codex => (
+        )),
+        AdapterKind::Codex => Ok((
             profile.bin.clone().unwrap_or_else(|| "codex".into()),
             vec![
                 "exec".into(),
@@ -149,17 +152,12 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "read-only".into(),
                 prompt.to_string(),
             ],
-        ),
+        )),
         AdapterKind::Custom => {
             let Some(b) = profile.bin.clone() else {
-                return AdapterOutput {
-                    ok: false,
-                    status: ReviewStatus::Failed,
-                    text: String::new(),
-                    error: "custom adapter requires `bin` in config.toml".into(),
-                };
+                return Err("custom adapter requires `bin` in config.toml".into());
             };
-            let pf = prompt_file.path().display().to_string();
+            let pf = prompt_file_path.display().to_string();
             let wd = work_dir.display().to_string();
             let resolved = profile
                 .args_template
@@ -176,7 +174,56 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                     )
                 })
                 .collect();
-            (b, resolved)
+            Ok((b, resolved))
+        }
+    }
+}
+
+pub fn check_adapter_isolation(profile: &ReviewerProfile) -> std::result::Result<(), &'static str> {
+    match profile.adapter {
+        AdapterKind::Agy => Err("AGY cannot verify tool-blocked read-only isolation"),
+        AdapterKind::Gemini | AdapterKind::Claude | AdapterKind::Codex | AdapterKind::Custom => {
+            Ok(())
+        }
+    }
+}
+
+pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
+    if let Err(reason) = check_adapter_isolation(profile) {
+        return AdapterOutput {
+            ok: false,
+            status: ReviewStatus::Skipped,
+            text: String::new(),
+            error: reason.into(),
+            diagnostic: Some("category=isolation_unverified".into()),
+        };
+    }
+    let prompt_file = match tempfile::NamedTempFile::new().and_then(|mut file| {
+        file.write_all(prompt.as_bytes())?;
+        Ok(file)
+    }) {
+        Ok(file) => file,
+        Err(e) => {
+            return AdapterOutput {
+                ok: false,
+                status: ReviewStatus::Failed,
+                text: String::new(),
+                error: format!("failed to prepare prompt file: {e}"),
+                diagnostic: None,
+            };
+        }
+    };
+
+    let (bin, args) = match build_adapter_command(profile, prompt, prompt_file.path(), work_dir) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return AdapterOutput {
+                ok: false,
+                status: ReviewStatus::Failed,
+                text: String::new(),
+                error: err,
+                diagnostic: None,
+            };
         }
     };
 
@@ -202,11 +249,13 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
             String::from_utf8_lossy(&stdout)
         );
         let status_kind = classify_failure(&diagnostic);
+        let code = classify_failure_code(status_kind, status);
         return AdapterOutput {
             ok: false,
             status: status_kind,
             text: String::new(),
             error: format!("Reviewer exited with {status} ({status_kind:?})"),
+            diagnostic: Some(format!("category={code}; exit={status}")),
         };
     }
 
@@ -222,6 +271,7 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
         status: ReviewStatus::Passed,
         text: trimmed.to_owned(),
         error: String::new(),
+        diagnostic: None,
     }
 }
 
@@ -231,10 +281,18 @@ fn failed(reason: &str) -> AdapterOutput {
         status: ReviewStatus::Failed,
         text: String::new(),
         error: reason.into(),
+        diagnostic: None,
     }
 }
 
 type Captured = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
+
+pub(crate) fn run_bounded(
+    command: Command,
+    timeout: Duration,
+) -> std::result::Result<Captured, &'static str> {
+    capture(command, timeout)
+}
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn capture(_: Command, _: Duration) -> Result<Captured, &'static str> {
@@ -475,6 +533,94 @@ printf '%70000s' ' '"#,
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn agy_refuses_execution_without_verified_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("ran");
+        let bin = dir.path().join("mock-agy");
+        let script = format!("#!/bin/sh\ntouch '{}'\necho ok\n", sentinel.display());
+        fs::write(&bin, script).unwrap();
+        let mut perms = fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin, perms).unwrap();
+
+        let profile = ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: Some(bin.display().to_string()),
+            args_template: vec![],
+            timeout_secs: 10,
+            enabled: true,
+        };
+        let out = run_reviewer(&profile, "Review this PR", dir.path());
+        assert!(!out.ok);
+        assert_eq!(out.status, ReviewStatus::Skipped);
+        assert_eq!(
+            out.diagnostic.as_deref(),
+            Some("category=isolation_unverified")
+        );
+        assert!(!sentinel.exists(), "AGY subprocess must never be spawned");
+    }
+
+    #[test]
+    fn agy_places_model_before_attached_print_prompt() {
+        let profile = ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: crate::model::ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: Some("/usr/local/bin/agy".into()),
+            args_template: vec![],
+            timeout_secs: 120,
+            enabled: true,
+        };
+        let (bin, args) = build_adapter_command(
+            &profile,
+            "Review this PR",
+            Path::new("/tmp/p"),
+            Path::new("/tmp/w"),
+        )
+        .unwrap();
+        assert_eq!(bin, "/usr/local/bin/agy");
+        assert_eq!(args[0], "--sandbox");
+        assert_eq!(args[1], "--model");
+        assert_eq!(args[2], "gemini-4-neon-medium");
+        assert_eq!(args[3], "--mode");
+        assert_eq!(args[4], "plan");
+        assert_eq!(args.last().unwrap(), "--print=Review this PR");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn failure_diagnostic_omits_raw_stdout_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ReviewerProfile {
+            id: "leaky-custom".into(),
+            adapter: AdapterKind::Custom,
+            family: ModelFamily::Custom("test".into()),
+            model: "mock-1".into(),
+            bin: Some("sh".into()),
+            args_template: vec![
+                "-c".into(),
+                "printf 'SYNTHETIC_PRIVATE_CODE_MARKER_98765'; printf 'CUSTOM_CRED_TOKEN_ABC' >&2; exit 2".into(),
+            ],
+            timeout_secs: 10,
+            enabled: true,
+        };
+        let out = run_reviewer(&profile, "hello", dir.path());
+        assert!(!out.ok);
+        let diag = out.diagnostic.unwrap();
+        assert!(!out.error.contains("SYNTHETIC_PRIVATE_CODE_MARKER_98765"));
+        assert!(!out.error.contains("CUSTOM_CRED_TOKEN_ABC"));
+        assert!(!diag.contains("SYNTHETIC_PRIVATE_CODE_MARKER_98765"));
+        assert!(!diag.contains("CUSTOM_CRED_TOKEN_ABC"));
+        assert!(diag.contains("category=cli_usage_error"));
+    }
+
     #[test]
     fn custom_adapter_executes_and_strips_github_tokens() {
         let dir =

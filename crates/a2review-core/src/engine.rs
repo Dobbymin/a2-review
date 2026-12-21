@@ -1,11 +1,12 @@
 use crate::Result;
-use crate::adapters::{build_review_prompt, run_reviewer};
+use crate::adapters::{build_review_prompt, check_adapter_isolation, run_reviewer};
 use crate::config::{Config, RepoConfig, ReviewerProfile};
 use crate::detect::{
-    ReviewerSelectionError, detect_impl_families, format_review_comment,
+    ReviewerSelectionError, detect_impl_families_with_aliases, format_review_comment,
     has_valid_cross_review_for_sha, is_docs_only, parse_review_header, parse_review_verdict,
-    render_review_verdict, select_reviewer,
+    render_review_verdict, select_eligible_reviewers,
 };
+use crate::events::{EventEntry, EventKind, append_event};
 use crate::gate;
 use crate::github::GhClient;
 use crate::model::{
@@ -14,7 +15,83 @@ use crate::model::{
 };
 use crate::store::{ProcessLock, StateStore};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+
+pub const HEARTBEAT_FILE: &str = "heartbeat.json";
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewOptions {
+    pub dry_run: bool,
+    pub force: bool,
+    pub verbose: bool,
+}
+
+impl Default for ReviewOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            force: false,
+            verbose: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub updated_at: DateTime<Utc>,
+    pub open_prs: usize,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+pub fn write_heartbeat(state_dir: &Path, hb: &Heartbeat) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let path = state_dir.join(HEARTBEAT_FILE);
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(state_dir)
+        && serde_json::to_writer(&mut tmp, hb).is_ok()
+        && tmp.flush().is_ok()
+    {
+        let _ = tmp.persist(path);
+    }
+}
+
+pub fn read_heartbeat(state_dir: &Path) -> Option<Heartbeat> {
+    let raw = std::fs::read_to_string(state_dir.join(HEARTBEAT_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn emit_event(state_dir: &Path, dry_run: bool, entry: EventEntry) {
+    if !dry_run {
+        let _ = append_event(state_dir, &entry);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pr_event(
+    kind: EventKind,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+    reviewer_id: Option<&str>,
+    reason_code: Option<&str>,
+    message: impl Into<String>,
+    diagnostic: Option<String>,
+) -> EventEntry {
+    let mut e = EventEntry::new(kind, message);
+    e.repo = Some(repo.to_owned());
+    e.pr_number = Some(pr_number);
+    e.head_sha = Some(head_sha.to_owned());
+    e.reviewer_id = reviewer_id.map(str::to_owned);
+    e.reason_code = reason_code.map(str::to_owned);
+    e.diagnostic = diagnostic;
+    e
+}
 
 fn valid_oid(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
@@ -63,6 +140,7 @@ struct Decision<'a> {
     gate: GateStatus,
     round: usize,
     findings: usize,
+    retry_count: u32,
     dry_run: bool,
 }
 
@@ -122,6 +200,7 @@ impl Decision<'_> {
                 round_number: report.round_number,
                 findings_count: report.findings_count,
                 cross_family: report.cross_family,
+                retry_count: self.retry_count,
             },
         );
         store.save()
@@ -246,12 +325,65 @@ pub fn review_single_pr_with_log(
     dry_run: bool,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<ReviewActionReport> {
-    let report = decide(cfg, repo_cfg, pr, gh, store, dry_run, on_log)?;
-    on_log(&format!(
-        "  #{} {:?} — {}",
-        pr.number, report.status, report.message
-    ));
+    review_single_pr_with_options(
+        cfg,
+        repo_cfg,
+        pr,
+        gh,
+        store,
+        ReviewOptions {
+            dry_run,
+            force: false,
+            verbose: true,
+        },
+        on_log,
+    )
+}
+
+pub fn review_single_pr_with_options(
+    cfg: &Config,
+    repo_cfg: &RepoConfig,
+    pr: &PrInfo,
+    gh: &GhClient,
+    store: &mut StateStore,
+    opts: ReviewOptions,
+    on_log: &mut dyn FnMut(&str),
+) -> Result<ReviewActionReport> {
+    let report = decide(cfg, repo_cfg, pr, gh, store, opts, on_log)?;
+    if opts.verbose || report.status != ReviewStatus::Skipped {
+        on_log(&format!(
+            "  #{} {:?} — {}",
+            pr.number, report.status, report.message
+        ));
+    }
     Ok(report)
+}
+
+fn record_skip(
+    d: &Decision<'_>,
+    store: &mut StateStore,
+    reason_code: &str,
+    message: impl Into<String>,
+) -> ReviewActionReport {
+    let msg = message.into();
+    if !d.dry_run && store.record_skip_reason(d.repo, d.pr.number, &d.head, reason_code) {
+        let _ = store.save();
+        emit_event(
+            &d.cfg.state_dir,
+            false,
+            pr_event(
+                EventKind::ReviewSkipped,
+                d.repo,
+                d.pr.number,
+                &d.head,
+                d.reviewer.map(|r| r.id.as_str()),
+                Some(reason_code),
+                &msg,
+                None,
+            ),
+        );
+    }
+    d.report(ReviewStatus::Skipped, None, msg)
 }
 
 fn decide(
@@ -260,9 +392,24 @@ fn decide(
     pr: &PrInfo,
     gh: &GhClient,
     store: &mut StateStore,
-    dry_run: bool,
+    opts: ReviewOptions,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<ReviewActionReport> {
+    decide_with_runner(cfg, repo_cfg, pr, gh, store, opts, on_log, run_reviewer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_with_runner(
+    cfg: &Config,
+    repo_cfg: &RepoConfig,
+    pr: &PrInfo,
+    gh: &GhClient,
+    store: &mut StateStore,
+    opts: ReviewOptions,
+    on_log: &mut dyn FnMut(&str),
+    runner: fn(&ReviewerProfile, &str, &Path) -> crate::adapters::AdapterOutput,
+) -> Result<ReviewActionReport> {
+    let dry_run = opts.dry_run;
     cfg.validate_reviewer_policies()?;
     repo_cfg.validate_gate_config()?;
     let repo = &repo_cfg.repo;
@@ -272,24 +419,26 @@ fn decide(
         cfg,
         repo,
         pr,
-        det: detect_impl_families(pr),
+        det: detect_impl_families_with_aliases(pr, &cfg.model_aliases),
         reviewer: None,
         head: pr.head_ref_oid.to_ascii_lowercase(),
         gate: GateStatus::Skipped,
         round: 0,
         findings: 0,
+        retry_count: 0,
         dry_run,
     };
     if !valid_oid(&d.head) {
         return Ok(d.report(ReviewStatus::Failed, None, "Invalid 40-char headRefOid"));
     }
     if pr.is_draft {
-        return Ok(d.report(ReviewStatus::Skipped, None, "Draft PR skipped"));
+        return Ok(record_skip(&d, store, "draft", "Draft PR skipped"));
     }
     if pr.is_cross_repository == Some(true) && !repo_cfg.allow_fork_prs {
-        return Ok(d.report(
-            ReviewStatus::Skipped,
-            None,
+        return Ok(record_skip(
+            &d,
+            store,
+            "fork_blocked",
             "Fork/cross-repository PR blocked by policy",
         ));
     }
@@ -304,9 +453,10 @@ fn decide(
             );
         }
         if !repo_cfg.allow_fork_prs {
-            return Ok(d.report(
-                ReviewStatus::Skipped,
-                None,
+            return Ok(record_skip(
+                &d,
+                store,
+                "missing_origin",
                 "Missing repository origin attestation",
             ));
         }
@@ -314,17 +464,19 @@ fn decide(
     if repo_cfg.context_mode == ContextMode::WorktreeReadonly
         && pr.is_cross_repository != Some(false)
     {
-        return Ok(d.report(
-            ReviewStatus::Skipped,
-            None,
+        return Ok(record_skip(
+            &d,
+            store,
+            "worktree_origin",
             "Worktree context requires a confirmed same-repository PR",
         ));
     }
     if is_docs_only(pr) {
-        return Ok(d.report(ReviewStatus::Skipped, None, "Docs-only PR skipped"));
+        return Ok(record_skip(&d, store, "docs_only", "Docs-only PR skipped"));
     }
     let key = StateStore::record_key(repo, pr.number, &d.head, &cfg.policy_version);
-    if let Some(prev) = store.data.records.get(&key)
+    let mut next_retry_count = 0u32;
+    if let Some(prev) = store.data.records.get(&key).cloned()
         && (!worktree || prev.base_sha.eq_ignore_ascii_case(&pr.base_ref_oid))
         && prev.status != ReviewStatus::Skipped
         && !(gated
@@ -334,74 +486,176 @@ fn decide(
                 ReviewStatus::Passed | ReviewStatus::ChangesRequested
             ))
     {
-        let status = match prev.status {
-            ReviewStatus::SameFamilyBlocked
-            | ReviewStatus::DeterministicFailed
-            | ReviewStatus::NeedsHuman => prev.status,
-            // A previously interrupted adapter may already have run; don't launch it again automatically.
-            ReviewStatus::Running => ReviewStatus::NeedsHuman,
-            _ => ReviewStatus::Skipped,
-        };
-        let mut report = d.report(
-            status,
-            prev.verdict,
-            format!(
-                "Already processed for SHA {} ({:?}): {}",
-                &d.head[..7],
-                prev.status,
-                prev.message
-            ),
+        let forceable = matches!(
+            prev.status,
+            ReviewStatus::Failed
+                | ReviewStatus::QuotaExceeded
+                | ReviewStatus::AuthRequired
+                | ReviewStatus::NeedsHuman
+                | ReviewStatus::StaleHead
         );
-        report.reviewer_id = (!prev.reviewer_id.is_empty()).then(|| prev.reviewer_id.clone());
-        report.deterministic_gate_status = prev.deterministic_gate_status;
-        report.round_number = prev.round_number;
-        report.findings_count = prev.findings_count;
-        report.cross_family = prev.cross_family;
-        if prev.status == ReviewStatus::Running && !dry_run {
-            let rec = store.data.records.get_mut(&key).expect("record exists");
-            rec.status = ReviewStatus::NeedsHuman;
-            rec.message = "Previous model review was interrupted; inspect PR manually".into();
-            rec.updated_at = Utc::now();
-            report.message.clone_from(&rec.message);
-            store.save()?;
+        let retryable = matches!(
+            prev.status,
+            ReviewStatus::Failed | ReviewStatus::QuotaExceeded | ReviewStatus::AuthRequired
+        );
+        if opts.force && forceable {
+            next_retry_count = 0;
+        } else if retryable {
+            if prev.retry_count < cfg.max_failure_retries {
+                let elapsed = (Utc::now() - prev.updated_at).num_seconds();
+                if elapsed >= cfg.retry_cooldown_secs as i64 {
+                    next_retry_count = prev.retry_count.saturating_add(1);
+                } else {
+                    let wait = (cfg.retry_cooldown_secs as i64).saturating_sub(elapsed);
+                    let msg = format!(
+                        "Retry cooldown active ({wait}s remaining, attempt {}/{})",
+                        prev.retry_count, cfg.max_failure_retries
+                    );
+                    let mut report = record_skip(&d, store, "retry_cooldown", msg);
+                    report.reviewer_id = (!prev.reviewer_id.is_empty()).then_some(prev.reviewer_id);
+                    return Ok(report);
+                }
+            } else {
+                d.retry_count = prev.retry_count;
+                let msg = format!(
+                    "Automatic retries exhausted ({}/{}); human review required",
+                    prev.retry_count, cfg.max_failure_retries
+                );
+                emit_event(
+                    &cfg.state_dir,
+                    dry_run,
+                    pr_event(
+                        EventKind::NeedsHuman,
+                        repo,
+                        pr.number,
+                        &d.head,
+                        (!prev.reviewer_id.is_empty()).then_some(prev.reviewer_id.as_str()),
+                        Some("retries_exhausted"),
+                        &msg,
+                        None,
+                    ),
+                );
+                return d.finish(store, gh, ReviewStatus::NeedsHuman, msg);
+            }
+        } else {
+            let status = match prev.status {
+                ReviewStatus::SameFamilyBlocked
+                | ReviewStatus::DeterministicFailed
+                | ReviewStatus::NeedsHuman => prev.status,
+                // A previously interrupted adapter may already have run; don't launch it again automatically.
+                ReviewStatus::Running => ReviewStatus::NeedsHuman,
+                _ => ReviewStatus::Skipped,
+            };
+            let mut report = d.report(
+                status,
+                prev.verdict,
+                format!(
+                    "Already processed for SHA {} ({:?}): {}",
+                    &d.head[..7],
+                    prev.status,
+                    prev.message
+                ),
+            );
+            report.reviewer_id = (!prev.reviewer_id.is_empty()).then(|| prev.reviewer_id.clone());
+            report.deterministic_gate_status = prev.deterministic_gate_status;
+            report.round_number = prev.round_number;
+            report.findings_count = prev.findings_count;
+            report.cross_family = prev.cross_family;
+            if prev.status == ReviewStatus::Running && !dry_run {
+                let rec = store.data.records.get_mut(&key).expect("record exists");
+                rec.status = ReviewStatus::NeedsHuman;
+                rec.message = "Previous model review was interrupted; inspect PR manually".into();
+                rec.updated_at = Utc::now();
+                report.message.clone_from(&rec.message);
+                store.save()?;
+                emit_event(
+                    &cfg.state_dir,
+                    false,
+                    pr_event(
+                        EventKind::NeedsHuman,
+                        repo,
+                        pr.number,
+                        &d.head,
+                        report.reviewer_id.as_deref(),
+                        Some("interrupted"),
+                        &report.message,
+                        None,
+                    ),
+                );
+            }
+            ensure_attention_notice(store, gh, pr, &mut report)?;
+            return Ok(report);
         }
-        ensure_attention_notice(store, gh, pr, &mut report)?;
-        return Ok(report);
     }
     let existing_review = has_valid_cross_review_for_sha(&pr.comments, &d.head);
     // Gated policies must not be bypassed by an existing, ungated comment.
-    if !worktree && let Some(verdict) = existing_review {
-        return Ok(d.report(
-            ReviewStatus::Skipped,
-            Some(verdict),
+    if !worktree
+        && !opts.force
+        && let Some(verdict) = existing_review
+    {
+        let mut rep = record_skip(
+            &d,
+            store,
+            "already_reviewed",
             "Existing cross-model review on this SHA",
-        ));
+        );
+        rep.verdict = Some(verdict);
+        return Ok(rep);
     }
     if d.det.families.is_empty() && !repo_cfg.review_unknown.unwrap_or(cfg.review_unknown) {
-        return Ok(d.report(
-            ReviewStatus::Skipped,
-            None,
-            "Implementation model family not detected (set Implemented-By header or impl:* label)",
-        ));
+        let detail = if d.det.source == "pr_body_header_unknown" {
+            format!(
+                "Unrecognized explicit implementation model '{}' (add it to [model_aliases])",
+                d.det.display_label()
+            )
+        } else {
+            "Implementation model family not detected (set Implemented-By header or impl:* label)"
+                .into()
+        };
+        return Ok(record_skip(&d, store, "impl_unknown", detail));
     }
     let prior = prior_rounds(store, repo, pr, &d.head);
     d.round = prior.saturating_add(1);
-    if prior > cfg.max_rereviews_per_pr {
-        return d.finish(
-            store,
-            gh,
-            ReviewStatus::NeedsHuman,
-            format!("Re-review limit reached after {prior} rounds; human review required"),
+    if !opts.force && prior > cfg.max_rereviews_per_pr {
+        let msg = format!("Re-review limit reached after {prior} rounds; human review required");
+        emit_event(
+            &cfg.state_dir,
+            dry_run,
+            pr_event(
+                EventKind::NeedsHuman,
+                repo,
+                pr.number,
+                &d.head,
+                None,
+                Some("rereview_limit"),
+                &msg,
+                None,
+            ),
         );
+        return d.finish(store, gh, ReviewStatus::NeedsHuman, msg);
     }
-    let reviewer = match select_reviewer(
+    let candidates = match select_eligible_reviewers(
         &d.det.families,
         repo_cfg,
         &cfg.reviewers,
         cfg.allowed_reviewer_pairs.as_deref(),
     ) {
-        Ok(r) => r,
+        Ok(list) => list,
         Err(ReviewerSelectionError::SameFamily) => {
+            emit_event(
+                &cfg.state_dir,
+                dry_run,
+                pr_event(
+                    EventKind::ReviewSkipped,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    None,
+                    Some("same_family"),
+                    "Only same-family reviewers remain; review blocked",
+                    None,
+                ),
+            );
             return d.finish(
                 store,
                 gh,
@@ -410,26 +664,54 @@ fn decide(
             );
         }
         Err(ReviewerSelectionError::NoEligible) => {
-            return Ok(d.report(
-                ReviewStatus::Skipped,
-                None,
+            return Ok(record_skip(
+                &d,
+                store,
+                "no_eligible",
                 "No eligible cross-family reviewer under configured policy",
             ));
         }
     };
+    let reviewer = candidates
+        .iter()
+        .copied()
+        .find(|r| check_adapter_isolation(r).is_ok());
+    let Some(reviewer) = reviewer else {
+        return Ok(record_skip(
+            &d,
+            store,
+            "isolation_unverified",
+            "No eligible reviewer has verified read-only isolation (AGY is blocked; enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
+        ));
+    };
     d.reviewer = Some(reviewer);
     if let Some(cap) = repo_cfg.max_reviews_per_day
-        && store.today_count(repo) >= cap
+        && store.today_invocations(repo).max(store.today_count(repo)) >= cap
     {
-        return Ok(d.report(
-            ReviewStatus::QuotaExceeded,
-            None,
-            format!("Daily review cap ({cap}) reached"),
-        ));
+        let msg = format!("Daily review cap ({cap}) reached");
+        if !dry_run && store.record_skip_reason(repo, pr.number, &d.head, "daily_cap") {
+            let _ = store.save();
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::ReviewSkipped,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    Some(&reviewer.id),
+                    Some("daily_cap"),
+                    &msg,
+                    None,
+                ),
+            );
+        }
+        return Ok(d.report(ReviewStatus::QuotaExceeded, None, msg));
     }
     if dry_run {
         return Ok(d.report(ReviewStatus::Running,None,format!("[DRY-RUN] Would review {repo}#{}@{} with {} ({} / {}), {:?}; no gate or model executed", pr.number, &d.head[..7],reviewer.id,reviewer.family,reviewer.model,repo_cfg.context_mode)));
     }
+    store.clear_skip_reason(repo, pr.number, &d.head);
     let mut check_names = Vec::new();
     let diff = if worktree {
         on_log(if gated {
@@ -452,9 +734,10 @@ fn decide(
         ) {
             Ok(result) => {
                 if result.diff.is_empty() {
-                    return Ok(d.report(
-                        ReviewStatus::Skipped,
-                        None,
+                    return Ok(record_skip(
+                        &d,
+                        store,
+                        "empty_diff",
                         "Pinned comparison contains no changes",
                     ));
                 }
@@ -483,7 +766,12 @@ fn decide(
             }
         }
     } else {
-        on_log("  Fetching PR diff");
+        on_log(&format!(
+            "Detected {}#{}@{} — fetching diff",
+            repo,
+            pr.number,
+            &d.head[..7]
+        ));
         gh.fetch_pr_diff(repo, pr.number, cfg.max_diff_chars)?
     };
     let reviewed = crate::diff_paths::reviewed_paths(&diff);
@@ -497,36 +785,229 @@ fn decide(
         .prefix("a2review-input-")
         .tempdir()?;
     let work_dir = empty.path();
-    on_log(&format!("  Running reviewer {}", reviewer.id));
+
     // Persist the attempt before launching: even an interrupted process consumes a round.
+    d.retry_count = next_retry_count;
     d.save(
         store,
         &d.report(ReviewStatus::Running, None, "Model review started"),
     )?;
-    let out = run_reviewer(reviewer, &prompt, work_dir);
-    if !out.ok {
-        return d.finish(store, gh, out.status, out.error);
-    }
-    let Some(structured) = parse_review_verdict(&out.text) else {
-        return d.finish(
-            store,
-            gh,
-            ReviewStatus::Failed,
-            "Reviewer output is not a valid structured ReviewVerdict",
+
+    let mut chosen: Option<(&ReviewerProfile, crate::model::ReviewVerdict)> = None;
+    let mut last_failure: Option<(ReviewStatus, String, Option<String>)> = None;
+    let mut invoked_any = false;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        d.reviewer = Some(candidate);
+        if let Err(reason) = check_adapter_isolation(candidate) {
+            if let Some(next) = candidates.get(idx + 1) {
+                let fb_msg = format!(
+                    "Skipping {} ({reason}); falling back to {}",
+                    candidate.id, next.id
+                );
+                on_log(&format!("  {fb_msg}"));
+                emit_event(
+                    &cfg.state_dir,
+                    false,
+                    pr_event(
+                        EventKind::ReviewerFallback,
+                        repo,
+                        pr.number,
+                        &d.head,
+                        Some(&next.id),
+                        Some("isolation_unverified"),
+                        &fb_msg,
+                        None,
+                    ),
+                );
+            }
+            continue;
+        }
+        invoked_any = true;
+        if let Some(cap) = repo_cfg.max_reviews_per_day
+            && store.today_invocations(repo).max(store.today_count(repo)) >= cap
+        {
+            let msg = format!(
+                "Daily review cap ({cap}) reached before invoking {}",
+                candidate.id
+            );
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::ReviewSkipped,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    Some(&candidate.id),
+                    Some("daily_cap"),
+                    &msg,
+                    None,
+                ),
+            );
+            return d.finish(store, gh, ReviewStatus::QuotaExceeded, msg);
+        }
+        store.increment_today_invocations(repo);
+        store.save()?;
+        on_log(&format!(
+            "  Reviewing {}#{}@{} via {} ({})",
+            repo,
+            pr.number,
+            &d.head[..7],
+            candidate.id,
+            candidate.model
+        ));
+        emit_event(
+            &cfg.state_dir,
+            false,
+            pr_event(
+                EventKind::ReviewStarted,
+                repo,
+                pr.number,
+                &d.head,
+                Some(&candidate.id),
+                None,
+                format!("Review started via {}", candidate.id),
+                None,
+            ),
         );
+        let out = runner(candidate, &prompt, work_dir);
+        if !out.ok {
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::ReviewFailed,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    Some(&candidate.id),
+                    Some("adapter_error"),
+                    &out.error,
+                    out.diagnostic.clone(),
+                ),
+            );
+            last_failure = Some((out.status, out.error, out.diagnostic));
+            if let Some(next) = candidates.get(idx + 1) {
+                let fb_msg = format!("Falling back from {} to {}", candidate.id, next.id);
+                on_log(&format!("  {fb_msg}"));
+                emit_event(
+                    &cfg.state_dir,
+                    false,
+                    pr_event(
+                        EventKind::ReviewerFallback,
+                        repo,
+                        pr.number,
+                        &d.head,
+                        Some(&next.id),
+                        Some("adapter_error"),
+                        &fb_msg,
+                        None,
+                    ),
+                );
+            }
+            continue;
+        }
+        let Some(structured) = parse_review_verdict(&out.text) else {
+            let err_msg = "Reviewer output is not a valid structured ReviewVerdict".to_string();
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::ReviewFailed,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    Some(&candidate.id),
+                    Some("invalid_verdict"),
+                    &err_msg,
+                    None,
+                ),
+            );
+            last_failure = Some((ReviewStatus::Failed, err_msg, None));
+            if let Some(next) = candidates.get(idx + 1) {
+                let fb_msg = format!("Falling back from {} to {}", candidate.id, next.id);
+                on_log(&format!("  {fb_msg}"));
+                emit_event(
+                    &cfg.state_dir,
+                    false,
+                    pr_event(
+                        EventKind::ReviewerFallback,
+                        repo,
+                        pr.number,
+                        &d.head,
+                        Some(&next.id),
+                        Some("invalid_verdict"),
+                        &fb_msg,
+                        None,
+                    ),
+                );
+            }
+            continue;
+        };
+        if structured
+            .findings
+            .iter()
+            .any(|finding| !reviewed.contains(&finding.file_path))
+        {
+            let err_msg = "Finding references a file outside the reviewed diff".to_string();
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::ReviewFailed,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    Some(&candidate.id),
+                    Some("finding_outside_diff"),
+                    &err_msg,
+                    None,
+                ),
+            );
+            last_failure = Some((ReviewStatus::Failed, err_msg, None));
+            continue;
+        }
+        chosen = Some((candidate, structured));
+        break;
+    }
+
+    let Some((reviewer, structured)) = chosen else {
+        if !invoked_any {
+            return Ok(record_skip(
+                &d,
+                store,
+                "isolation_unverified",
+                "No eligible reviewer has verified read-only isolation (AGY is blocked; enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
+            ));
+        }
+        let (status, err_msg, _diag) = last_failure.unwrap_or((
+            ReviewStatus::Failed,
+            "No eligible reviewer succeeded".into(),
+            None,
+        ));
+        if next_retry_count >= cfg.max_failure_retries {
+            let human_msg =
+                format!("All reviewers failed after {next_retry_count} retries: {err_msg}");
+            emit_event(
+                &cfg.state_dir,
+                false,
+                pr_event(
+                    EventKind::NeedsHuman,
+                    repo,
+                    pr.number,
+                    &d.head,
+                    d.reviewer.map(|r| r.id.as_str()),
+                    Some("retries_exhausted"),
+                    &human_msg,
+                    None,
+                ),
+            );
+            return d.finish(store, gh, ReviewStatus::NeedsHuman, human_msg);
+        }
+        return d.finish(store, gh, status, err_msg);
     };
-    if structured
-        .findings
-        .iter()
-        .any(|finding| !reviewed.contains(&finding.file_path))
-    {
-        return d.finish(
-            store,
-            gh,
-            ReviewStatus::Failed,
-            "Finding references a file outside the reviewed diff",
-        );
-    }
+    d.reviewer = Some(reviewer);
+    d.retry_count = 0;
     d.findings = structured.findings.len();
     let current = if worktree {
         let latest = gh.view_pr(repo, pr.number)?;
@@ -571,11 +1052,22 @@ fn decide(
         Verdict::Pass => ReviewStatus::Passed,
         Verdict::ChangesRequested => ReviewStatus::ChangesRequested,
     };
-    let report = d.report(
-        status,
-        Some(verdict),
-        format!("Posted {verdict} review via {}", reviewer.id),
+    let posted_msg = format!("Posted {verdict} review via {}", reviewer.id);
+    emit_event(
+        &cfg.state_dir,
+        false,
+        pr_event(
+            EventKind::ReviewPosted,
+            repo,
+            pr.number,
+            &d.head,
+            Some(&reviewer.id),
+            None,
+            &posted_msg,
+            None,
+        ),
     );
+    let report = d.report(status, Some(verdict), posted_msg);
     d.save(store, &report)?;
     Ok(report)
 }
@@ -595,14 +1087,53 @@ pub fn poll_once_with_log(
     dry_run: bool,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<Vec<ReviewActionReport>> {
+    poll_once_with_options(
+        cfg,
+        repo_filter,
+        pr_filter,
+        ReviewOptions {
+            dry_run,
+            force: false,
+            verbose: true,
+        },
+        on_log,
+    )
+}
+
+pub fn poll_once_with_options(
+    cfg: &Config,
+    repo_filter: Option<&str>,
+    pr_filter: Option<u64>,
+    opts: ReviewOptions,
+    on_log: &mut dyn FnMut(&str),
+) -> Result<Vec<ReviewActionReport>> {
     let lock_path = cfg.state_dir.join("a2review.lock");
     let Some(_lock) = ProcessLock::try_acquire(&lock_path)? else {
-        on_log("lock busy (another a2review instance is running); skipping tick");
+        if opts.verbose {
+            on_log("lock busy (another a2review instance is running); skipping tick");
+        }
+        emit_event(
+            &cfg.state_dir,
+            opts.dry_run,
+            EventEntry::new(EventKind::LockBusy, "lock busy; skipping tick"),
+        );
+        if !opts.dry_run {
+            write_heartbeat(
+                &cfg.state_dir,
+                &Heartbeat {
+                    updated_at: Utc::now(),
+                    open_prs: 0,
+                    status: "lock_busy".into(),
+                    last_error: None,
+                },
+            );
+        }
         return Ok(vec![]);
     };
     let mut store = StateStore::load(&cfg.state_dir)?;
     let gh = GhClient::new(&cfg.gh_bin);
     let mut reports = Vec::new();
+    let mut open_prs_total = 0usize;
 
     for repo_cfg in &cfg.repos {
         if !repo_cfg.enabled {
@@ -617,12 +1148,26 @@ pub fn poll_once_with_log(
             Some(n) => vec![gh.view_pr(&repo_cfg.repo, n)?],
             None => gh.list_open_prs(&repo_cfg.repo)?,
         };
-        on_log(&format!("{}: {} open PR(s)", repo_cfg.repo, prs.len()));
+        open_prs_total += prs.len();
+        if opts.verbose {
+            on_log(&format!("{}: {} open PR(s)", repo_cfg.repo, prs.len()));
+        }
         for pr in prs {
             let rep =
-                review_single_pr_with_log(cfg, repo_cfg, &pr, &gh, &mut store, dry_run, on_log)?;
+                review_single_pr_with_options(cfg, repo_cfg, &pr, &gh, &mut store, opts, on_log)?;
             reports.push(rep);
         }
+    }
+    if !opts.dry_run {
+        write_heartbeat(
+            &cfg.state_dir,
+            &Heartbeat {
+                updated_at: Utc::now(),
+                open_prs: open_prs_total,
+                status: "idle".into(),
+                last_error: None,
+            },
+        );
     }
     Ok(reports)
 }
@@ -841,6 +1386,9 @@ mod tests {
             max_rereviews_per_pr: 2,
             max_diff_chars: 10_000,
             review_unknown: false,
+            model_aliases: std::collections::BTreeMap::new(),
+            retry_cooldown_secs: 300,
+            max_failure_retries: 2,
             state_dir,
             reviewers: vec![
                 ReviewerProfile {
@@ -855,7 +1403,7 @@ mod tests {
                 },
                 ReviewerProfile {
                     id: "agy-gemini".into(),
-                    adapter: AdapterKind::Agy,
+                    adapter: AdapterKind::Gemini,
                     family: ModelFamily::Gemini,
                     model: "gemini-4-neon-medium".into(),
                     bin: None,
@@ -920,5 +1468,428 @@ mod tests {
         assert_eq!(rep3.status, ReviewStatus::QuotaExceeded);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retry_cooldown_exhaustion_and_force_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cfg, repo_cfg) = test_config(dir.path().to_path_buf());
+        cfg.retry_cooldown_secs = 300;
+        cfg.max_failure_retries = 2;
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new("gh");
+        let pr = base_pr();
+
+        let key = StateStore::record_key("owner/demo", pr.number, &pr.head_ref_oid, "v1");
+        store.data.records.insert(
+            key.clone(),
+            ReviewRecord {
+                schema_version: SCHEMA_VERSION,
+                repo: "owner/demo".into(),
+                pr_number: pr.number,
+                head_sha: pr.head_ref_oid.clone(),
+                policy_version: "v1".into(),
+                base_sha: pr.base_ref_oid.clone(),
+                impl_families: vec![ModelFamily::Claude],
+                impl_label: "Claude Code".into(),
+                reviewer_id: "agy-gemini".into(),
+                reviewer_family: Some(ModelFamily::Gemini),
+                reviewer_model: "gemini-4-neon-medium".into(),
+                status: ReviewStatus::Failed,
+                verdict: None,
+                message: "exit 2".into(),
+                deterministic_gate_status: GateStatus::Skipped,
+                round_number: 1,
+                findings_count: 0,
+                cross_family: true,
+                retry_count: 0,
+                updated_at: Utc::now(),
+            },
+        );
+        // Within cooldown -> skipped
+        let mut logs = Vec::new();
+        let rep = review_single_pr_with_options(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |s| logs.push(s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(rep.status, ReviewStatus::Skipped);
+        assert!(rep.message.contains("cooldown"));
+        assert!(logs.is_empty(), "quiet mode must not log skipped PRs");
+
+        // Retries exhausted -> NeedsHuman
+        store.data.records.get_mut(&key).unwrap().retry_count = 2;
+        let rep2 = review_single_pr_with_options(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: true,
+                force: false,
+                verbose: true,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(rep2.status, ReviewStatus::NeedsHuman);
+
+        // Force overrides NeedsHuman / Failed
+        let rep3 = review_single_pr_with_options(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: true,
+                force: true,
+                verbose: true,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(rep3.status, ReviewStatus::Running);
+        assert!(rep3.message.contains("[DRY-RUN]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_to_next_cross_family_reviewer_and_logs_events() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("mock-gh");
+        let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  exit 0
+fi
+exit 1
+"#;
+        fs::write(&gh_path, script).unwrap();
+        let mut perms = fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gh_path, perms).unwrap();
+
+        let (mut cfg, repo_cfg) = test_config(dir.path().to_path_buf());
+        let mut repo_cfg = repo_cfg;
+        repo_cfg.max_reviews_per_day = Some(5);
+        cfg.reviewers.push(ReviewerProfile {
+            id: "codex-cli".into(),
+            adapter: AdapterKind::Codex,
+            family: ModelFamily::Gpt,
+            model: "gpt-6.2-sol".into(),
+            bin: None,
+            args_template: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        });
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new(gh_path.to_str().unwrap());
+        let pr = base_pr();
+
+        fn mock_runner(
+            profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            if profile.id == "agy-gemini" {
+                crate::adapters::AdapterOutput {
+                    ok: false,
+                    status: ReviewStatus::Failed,
+                    text: String::new(),
+                    error: "Reviewer exited with exit status: 2 (Failed)".into(),
+                    diagnostic: Some("bad flag order".into()),
+                }
+            } else {
+                crate::adapters::AdapterOutput {
+                    ok: true,
+                    status: ReviewStatus::Passed,
+                    text: r#"{"verdict":"PASS","findings":[],"checked_risks":["Checked fallback path."]}"#.into(),
+                    error: String::new(),
+                    diagnostic: None,
+                }
+            }
+        }
+
+        let mut logs = Vec::new();
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |s| logs.push(s.to_string()),
+            mock_runner,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::Passed);
+        assert_eq!(report.reviewer_id.as_deref(), Some("codex-cli"));
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("Falling back from agy-gemini to codex-cli"))
+        );
+
+        let events = crate::events::read_events(
+            dir.path(),
+            &crate::events::EventFilter {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| e.kind == EventKind::ReviewFailed));
+        assert!(events.iter().any(|e| e.kind == EventKind::ReviewerFallback));
+        assert!(events.iter().any(|e| e.kind == EventKind::ReviewPosted));
+        assert_eq!(store.today_invocations("owner/demo"), 2);
+        assert_eq!(store.today_count("owner/demo"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daily_invocation_cap_stops_fallback_before_extra_model_call() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("mock-gh");
+        let script = "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"diff\" ]; then\n  printf '%s\\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new'\n  exit 0\nfi\nexit 1\n";
+        fs::write(&gh_path, script).unwrap();
+        let mut perms = fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gh_path, perms).unwrap();
+
+        let (mut cfg, mut repo_cfg) = test_config(dir.path().to_path_buf());
+        repo_cfg.max_reviews_per_day = Some(1);
+        cfg.reviewers.push(ReviewerProfile {
+            id: "codex-cli".into(),
+            adapter: AdapterKind::Codex,
+            family: ModelFamily::Gpt,
+            model: "gpt-6.2-sol".into(),
+            bin: None,
+            args_template: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        });
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new(gh_path.to_str().unwrap());
+        let pr = base_pr();
+
+        fn failing_runner(
+            _profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            crate::adapters::AdapterOutput {
+                ok: false,
+                status: ReviewStatus::Failed,
+                text: String::new(),
+                error: "Reviewer exited with exit status: 1 (Failed)".into(),
+                diagnostic: Some("category=process_failed; exit=exit status: 1".into()),
+            }
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            failing_runner,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::QuotaExceeded);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(store.today_invocations("owner/demo"), 1);
+        assert_eq!(store.today_count("owner/demo"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_unisolated_agy_and_falls_back_without_invoking_or_charging_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("mock-gh");
+        let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  exit 0
+fi
+exit 1
+"#;
+        fs::write(&gh_path, script).unwrap();
+        let mut perms = fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gh_path, perms).unwrap();
+
+        let (mut cfg, mut repo_cfg) = test_config(dir.path().to_path_buf());
+        repo_cfg.max_reviews_per_day = Some(1);
+        cfg.reviewers = vec![
+            ReviewerProfile {
+                id: "agy-gemini".into(),
+                adapter: AdapterKind::Agy,
+                family: ModelFamily::Gemini,
+                model: "gemini-4-neon-medium".into(),
+                bin: None,
+                args_template: vec![],
+                timeout_secs: 30,
+                enabled: true,
+            },
+            ReviewerProfile {
+                id: "codex-cli".into(),
+                adapter: AdapterKind::Codex,
+                family: ModelFamily::Gpt,
+                model: "gpt-6.2-sol".into(),
+                bin: None,
+                args_template: vec![],
+                timeout_secs: 30,
+                enabled: true,
+            },
+        ];
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new(gh_path.to_str().unwrap());
+        let pr = base_pr();
+
+        fn runner(
+            profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            assert_ne!(profile.id, "agy-gemini", "AGY must never be invoked");
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            crate::adapters::AdapterOutput {
+                ok: true,
+                status: ReviewStatus::Passed,
+                text: r#"{"verdict":"PASS","findings":[],"checked_risks":["Checked fallback."]}"#
+                    .into(),
+                error: String::new(),
+                diagnostic: None,
+            }
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            runner,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::Passed);
+        assert_eq!(report.reviewer_id.as_deref(), Some("codex-cli"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(store.today_invocations("owner/demo"), 1);
+
+        let events = crate::events::read_events(
+            dir.path(),
+            &crate::events::EventFilter {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| {
+            e.kind == EventKind::ReviewerFallback
+                && e.reason_code.as_deref() == Some("isolation_unverified")
+        }));
+        assert!(events.iter().any(|e| e.kind == EventKind::ReviewPosted));
+    }
+
+    #[test]
+    fn skips_pr_when_only_unisolated_agy_is_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cfg, repo_cfg) = test_config(dir.path().to_path_buf());
+        cfg.reviewers = vec![ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: None,
+            args_template: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        }];
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new("gh");
+        let pr = base_pr();
+
+        fn never_called(
+            _profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            panic!("runner must not be called when isolation is unverified");
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            never_called,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::Skipped);
+        assert_eq!(store.today_invocations("owner/demo"), 0);
     }
 }

@@ -306,6 +306,8 @@ pub struct ReviewRecord {
     pub findings_count: usize,
     #[serde(default)]
     pub cross_family: bool,
+    #[serde(default)]
+    pub retry_count: u32,
     pub verdict: Option<Verdict>,
     pub message: String,
     pub updated_at: DateTime<Utc>,

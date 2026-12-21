@@ -8,7 +8,7 @@ A2Review는 GitHub PR을 구현에 참여하지 않은 모델 계열에 보내 �
 
 ## 빠른 시작
 
-macOS 또는 Linux, 안정 버전 Rust, [GitHub CLI](https://cli.github.com/) 2.81 이상이 필요합니다. 구현 모델과 다른 계열의 리뷰어 CLI를 하나 준비하고 로그인하세요.
+macOS 또는 Linux, 안정 버전 Rust, [GitHub CLI](https://cli.github.com/) 2.81 이상이 필요합니다. 구현 모델과 다른 계열의 리뷰어 CLI를 하나 준비하고 로그인하세요(`claude`, `codex`, `gemini` 또는 사용자 정의 CLI). `agy`는 현재 도구 차단 기반 읽기 전용 격리를 검증할 수 없어 기본 비활성화·실행 차단(`isolation_unverified`)되므로, `~/.config/a2review/config.toml`에서 다른 적격 CLI(예: Gemini 계열은 `gemini-cli`)를 `enabled = true`로 직접 활성화하세요.
 
 ```bash
 cargo install --locked --git https://github.com/Dobbymin/a2-review.git a2review-cli

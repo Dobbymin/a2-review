@@ -8,7 +8,7 @@ A2Review sends a GitHub pull request to a reviewer from a different model family
 
 ## Quick start
 
-You need macOS or Linux, stable Rust, [GitHub CLI](https://cli.github.com/) 2.81 or newer, and one signed-in reviewer CLI from a different family than the implementer.
+You need macOS or Linux, stable Rust, [GitHub CLI](https://cli.github.com/) 2.81 or newer, and one signed-in reviewer CLI from a different family than the implementer (e.g., `claude`, `codex`, `gemini`, or a custom CLI). The `agy` adapter is currently disabled by default and blocked during review (`isolation_unverified`) because tool-blocked read-only isolation cannot be verified; enable another eligible CLI (`enabled = true`) in `~/.config/a2review/config.toml` (for example, `gemini-cli` for Gemini-family reviews).
 
 ```bash
 cargo install --locked --git https://github.com/Dobbymin/a2-review.git a2review-cli

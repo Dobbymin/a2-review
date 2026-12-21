@@ -591,14 +591,12 @@ fn foreground_and_one_shot_actions_use_the_review_stream() {
     let mut terminal = Terminal::start(f.command(), 110, 30);
     terminal.wait_for("┌Review");
     terminal.send(b"3\r");
-    terminal.wait_for("fixture-user/menu:");
+    terminal.wait_for("watchstarted");
     terminal.send(b"\x1b");
     terminal.wait_for("중단했습니다.");
     terminal.send(b"3jj\r");
-    terminal.wait_for("fixture-user/menu:");
     terminal.wait_for("종료되었습니다.");
     terminal.send(b"3j\r");
-    terminal.wait_for("fixture-user/menu:");
     terminal.wait_for("종료되었습니다.");
     terminal.send(b"q");
     assert!(terminal.wait_exit().success());
