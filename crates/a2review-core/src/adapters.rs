@@ -883,7 +883,7 @@ if [ "$skip" != yes ]; then
   echo "Not inside a trusted directory and --skip-git-repo-check was not specified." >&2
   exit 1
 fi
-bytes=$(wc -c)
+bytes=$(wc -c | tr -d " ")
 printf '%90000s' ' ' >&2
 printf '%90000s' ' '
 printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$bytes" > "$out"
