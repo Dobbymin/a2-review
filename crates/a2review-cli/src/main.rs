@@ -2,6 +2,9 @@ mod menu;
 mod repos;
 mod stream;
 mod tui;
+#[cfg(unix)]
+mod update;
+mod update_runtime;
 
 use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
@@ -117,6 +120,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Install the latest stable official release without interrupting a review
+    Update,
+    /// Internal, read-only update compatibility check.
+    #[command(hide = true)]
+    UpdateProbe,
     /// Manage background OS daemon (macOS launchd / Linux systemd --user)
     Daemon {
         #[command(subcommand)]
@@ -242,12 +250,19 @@ fn run_watch_loop(
 ) -> std::result::Result<ExitCode, String> {
     let load = || Config::load(cfg_path).map_err(|e| e.to_string());
     let mut cfg = load()?;
+    let binary = update_runtime::RunningBinary::capture();
+    if !binary.matches_tui_parent() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let opts = ReviewOptions {
         dry_run,
         force: false,
         verbose,
     };
     if once {
+        let Some(_review) = binary.admit_review()? else {
+            return Ok(ExitCode::SUCCESS);
+        };
         let mut logger = |msg: &str| {
             if !as_json {
                 log_line(msg);
@@ -283,6 +298,16 @@ fn run_watch_loop(
         log_line(&startup);
     }
     loop {
+        if binary.ready_replacement() {
+            if std::env::var_os("A2REVIEW_TUI_WATCH").is_some() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            return binary.relaunch(None);
+        }
+        let Some(review) = binary.admit_review()? else {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        };
         let poll_secs = poll_interval(&cfg);
         let mut logger = |msg: &str| {
             if !as_json {
@@ -315,7 +340,16 @@ fn run_watch_loop(
                 }
             }
         }
-        thread::sleep(Duration::from_secs(poll_secs));
+        drop(review);
+        let sleep_started = std::time::Instant::now();
+        let interval = Duration::from_secs(poll_secs);
+        while !binary.ready_replacement() {
+            let remaining = interval.saturating_sub(sleep_started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(250)));
+        }
         // Never reuse stale repository permissions for the next tick. An
         // invalid, unreadable or deleted config stops the watch without polling.
         cfg = load()?;
@@ -396,6 +430,8 @@ fn run() -> std::result::Result<ExitCode, String> {
         Commands::TuiDialog { action } => tui::dialog(&cfg_path, action).map(|_| ExitCode::SUCCESS),
         Commands::Auth { action } => menu::auth_command(&cfg_path, action),
         Commands::Repo { action } => repos::run(&cfg_path, action).map(|()| ExitCode::SUCCESS),
+        Commands::Update => update_runtime::run_update(&cfg_path).map(|()| ExitCode::SUCCESS),
+        Commands::UpdateProbe => update_runtime::probe(&cfg_path).map(|()| ExitCode::SUCCESS),
         Commands::Init {
             repo,
             local_path,
@@ -414,6 +450,12 @@ fn run() -> std::result::Result<ExitCode, String> {
             json,
         } => {
             let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
+            let binary = update_runtime::RunningBinary::capture();
+            let Some(_review) = binary.admit_review()? else {
+                return Err(
+                    "An update is in progress. Run the review again after it finishes.".into(),
+                );
+            };
             let target_repo = resolve_repo(&cfg, repo.as_deref())?;
             let mut logger = |msg: &str| {
                 if !json {

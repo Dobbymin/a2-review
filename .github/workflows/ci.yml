@@ -19,4 +19,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Avoid ETXTBSY in executable fixtures when parallel tests fork.
+      - run: cargo test --workspace --locked -- --test-threads=1
+      - run: bash scripts/test-install-release.sh

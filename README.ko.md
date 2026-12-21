@@ -8,7 +8,7 @@ A2Review는 GitHub PR을 구현에 참여하지 않은 모델 계열에 보내 �
 
 ## 빠른 시작
 
-macOS 또는 Linux, 안정 버전 Rust, [GitHub CLI](https://cli.github.com/) 2.81 이상이 필요합니다. 구현 모델과 다른 계열의 리뷰어 CLI를 하나 준비하고 로그인하세요(`claude`, `codex`, `gemini` 또는 사용자 정의 CLI). `agy`는 현재 도구 차단 기반 읽기 전용 격리를 검증할 수 없어 기본 비활성화·실행 차단(`isolation_unverified`)되므로, `~/.config/a2review/config.toml`에서 다른 적격 CLI(예: Gemini 계열은 `gemini-cli`)를 `enabled = true`로 직접 활성화하세요.
+macOS 또는 Linux와 [GitHub CLI](https://cli.github.com/) 2.81 이상이 필요합니다. 구현 모델과 다른 계열의 리뷰어 CLI를 하나 준비하고 로그인하세요(`claude`, `codex`, `gemini` 또는 사용자 정의 CLI). `agy`는 현재 도구 차단 기반 읽기 전용 격리를 검증할 수 없어 기본 비활성화 및 실행 차단(`isolation_unverified`)되므로, `~/.config/a2review/config.toml`에서 다른 적격 CLI(예: Gemini 계열은 `gemini-cli`)를 `enabled = true`로 직접 활성화하세요.
 
 ```bash
 cargo install --locked --git https://github.com/Dobbymin/a2-review.git a2review-cli
@@ -16,6 +16,19 @@ a2review
 a2review review 42 --repo owner/repo --dry-run
 a2review review 42 --repo owner/repo
 ```
+
+위 명령은 소스에서 빌드하므로 안정 버전 Rust가 필요합니다. [안정 릴리스](https://github.com/Dobbymin/a2-review/releases)가 게시되면 Apple Silicon Mac과 Ubuntu 22.04 이상(x86_64 또는 ARM64)에서 Rust 없이 설치할 수 있습니다.
+
+```bash
+mkdir a2review-download
+cd a2review-download
+gh release download --repo Dobbymin/a2-review --pattern install.sh
+bash install.sh
+```
+
+Cargo로 설치했다면 위 명령을 한 번만 실행하세요. Cargo의 기존 실행 파일을 교체하므로 먼저 A2Review를 닫아야 합니다. 데몬이 아직 활성 상태라면 운영을 멈출 수 있는 시간에 전환하세요. 진행 중인 리뷰를 강제 종료하지 말고, 데몬이 꺼진 상태에서 시작하고, 설치가 끝날 때까지 A2Review나 데몬을 다시 켜지 마세요. 기존 바이너리가 Cargo 기본 경로에 없다면 `CARGO_INSTALL_ROOT`에 기존 `bin`의 상위 디렉터리를 지정하세요. 설치 스크립트는 데몬 정의, 설정, 리뷰 기록을 바꾸지 않습니다. 실행이 멈췄는지 확인할 수 없으면 기존 바이너리도 건드리지 않습니다. 설치 후 데몬은 계속 쓰려는 경우에만 다시 켜세요.
+
+이후에는 `a2review update`로 업데이트하세요. 공식 GitHub 릴리스의 해시를 검증하고 진행 중인 리뷰가 끝날 때까지 기다린 뒤 교체합니다. 새 바이너리의 실행 또는 기존 설정 호환성 검사가 실패하면 이전 버전을 복구합니다. 실행 중인 watch와 TUI는 안전한 시점에 새 버전을 다시 열고, 주기 실행 데몬은 기존 설정을 유지한 채 다음 예약 실행부터 새 버전을 사용합니다.
 
 처음 실행하면 안내에 따라 GitHub에 로그인하고 저장소를 고르세요. `owner/repo`와 `42`를 실제 저장소와 PR 번호로 바꾸고, [구현 모델을 표시한](docs/review-policy.ko.md) 뒤 선택된 리뷰어가 설치돼 있고 로그인 상태인지 확인하세요. 드라이런은 GitHub 정보만 읽습니다. 실제 리뷰는 diff를 모델 제공사에 보낼 수 있고, 할당량을 쓰며 GitHub에 댓글을 남길 수 있습니다.
 
@@ -40,6 +53,7 @@ a2review review 42 --repo owner/repo
 | --- | --- |
 | 대시보드 또는 줄 기반 메뉴 열기 | `a2review` 또는 `a2review --plain` |
 | 저장소 연결하기 | `a2review repo add owner/repo` |
+| 최신 안정 버전으로 업데이트하기 | `a2review update` |
 | 터미널을 열어둔 채 PR 감시하기 | `a2review watch` |
 | 백그라운드에서 주기적으로 확인하기 | `a2review daemon install --interval 60` |
 | 현재 커밋의 검토 기록 확인하기 | `a2review verify 42 --repo owner/repo` |

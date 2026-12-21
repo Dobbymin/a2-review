@@ -1,5 +1,6 @@
 use std::path::Path;
 
+#[derive(Clone, Copy)]
 pub(crate) enum CaptureKind {
     Watch,
     Once,
@@ -15,7 +16,11 @@ pub(crate) struct Capture;
 
 #[cfg(not(unix))]
 impl Capture {
-    pub(crate) fn start(_config: &Path, _kind: CaptureKind) -> Result<Self, String> {
+    pub(crate) fn start(
+        _config: &Path,
+        _kind: CaptureKind,
+        _generation: Option<&str>,
+    ) -> Result<Self, String> {
         Err("Captured streams require Unix process groups; use --plain on this platform.".into())
     }
 
@@ -49,7 +54,11 @@ mod unix {
     }
 
     impl Capture {
-        pub(crate) fn start(config: &Path, kind: CaptureKind) -> Result<Self, String> {
+        pub(crate) fn start(
+            config: &Path,
+            kind: CaptureKind,
+            generation: Option<&str>,
+        ) -> Result<Self, String> {
             let (command, temp) = match kind {
                 CaptureKind::Logs => (log_command()?, None),
                 kind => {
@@ -59,7 +68,12 @@ mod unix {
                         CaptureKind::DryRun => &["--once", "--dry-run"],
                         CaptureKind::Logs => unreachable!(),
                     };
-                    let (cmd, temp) = watch_command(config, args)?;
+                    let (mut cmd, temp) = watch_command(config, args)?;
+                    cmd.env("A2REVIEW_TUI_WATCH", "1");
+                    cmd.env_remove("A2REVIEW_TUI_GENERATION");
+                    if let Some(generation) = generation {
+                        cmd.env("A2REVIEW_TUI_GENERATION", generation);
+                    }
                     (cmd, Some(temp))
                 }
             };
