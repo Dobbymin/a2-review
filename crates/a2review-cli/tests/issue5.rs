@@ -471,7 +471,14 @@ fn update_during_pending_watch_reopens_tui_before_starting_watch() {
     terminal.send(b"3\r");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !f.temp.join("probe-is-held").exists() {
-        assert!(Instant::now() < deadline, "watch probe did not start");
+        // Keep reading like a real terminal: a full PTY buffer would block
+        // the dashboard's next draw and with it the key that starts the probe.
+        terminal.drain();
+        assert!(
+            Instant::now() < deadline,
+            "watch probe did not start:\n{}",
+            String::from_utf8_lossy(&terminal.buffer)
+        );
         thread::sleep(Duration::from_millis(10));
     }
     fs::rename(replacement, binary).unwrap();
