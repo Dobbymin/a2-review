@@ -21,7 +21,7 @@ These are design motivations, not claims that every same-family review fails or 
 | Deterministic check | Per-repo opt-in `deterministic_checks = ["diff-whitespace"]` checks the pinned Git diff before contacting a model. Failure stops the review (`deterministic_failed`). An unconfigured check or a normal dry-run has gate `SKIPPED`; a successful empty pinned diff skips both check and model. |
 | Model verdict | The reviewer must return one structured `ReviewVerdict`. `PASS` requires at least one checked risk and no findings. `CHANGES_REQUESTED` requires a finding with severity, category, a file in the reviewed diff, line range, evidence, reproduction scenario and required change. Malformed output is a failure, not a pass. |
 | Stop and escalate | One initial review plus `max_rereviews_per_pr` rereviews (default: 2). Exceeding the limit or encountering an interrupted model attempt requires human review (`needs_human`). Gate failure and human attention share at most one notice per head SHA; unconfirmed delivery is not retried automatically. A notice is not a verdict. |
-| Execution | One-shot review, foreground watch and an optional OS daemon, with built-in `claude`, `codex`, `gemini`, `agy` and custom adapters. Authentication or quota errors do not silently switch providers. |
+| Execution | One-shot review, foreground watch and an optional OS daemon, with built-in `claude`, `codex`, `gemini` and custom adapters. `agy` is currently disabled by default and blocked during review (`isolation_unverified`) because tool-blocked read-only isolation cannot be verified; other eligible cross-family reviewers are tried via fallback. |
 
 ### Scope and roadmap
 
@@ -39,7 +39,7 @@ Only `diff-whitespace` ships as a deterministic check. General test, lint or sch
 
 - [GitHub CLI (`gh`)](https://cli.github.com/) **2.81+**
 - Recent stable Rust toolchain (Edition 2024); macOS or Linux for live reviews
-- For a live review, a trusted, working reviewer CLI for a family other than the tagged implementer (e.g., `claude`, `codex`, `gemini`, `agy`, or a custom CLI). The implementer's CLI need not be installed on the review host.
+- For a live review, a trusted, working reviewer CLI for a family other than the tagged implementer (e.g., `claude`, `codex`, `gemini`, or a custom CLI). The `agy` adapter is currently blocked because tool-blocked read-only isolation cannot be verified, so enable another eligible CLI (`enabled = true`) in `~/.config/a2review/config.toml` (for example, `gemini-cli` for Gemini-family reviews). The implementer's CLI need not be installed on the review host.
 
 ```bash
 git clone https://github.com/Dobbymin/a2-review.git

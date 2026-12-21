@@ -279,14 +279,18 @@ state_dir = "~/.cache/a2review"
 
 # Reviewers are matched by model family (NOT CLI binary name).
 # Order defines priority when multiple cross-model reviewers are eligible.
+# AGY is disabled and blocked by default because its CLI cannot currently
+# verify tool-blocked read-only isolation. Enable another eligible CLI below
+# (such as gemini-cli, claude-code, or codex-cli) for live reviews.
 [[reviewers]]
 id = "agy-gemini"
 adapter = "agy"
 family = "gemini"
 model = "gemini-4-neon-medium"
 timeout_secs = 300
-enabled = true
+enabled = false
 
+# Enable gemini-cli (set enabled = true) if you need Gemini-family reviews.
 [[reviewers]]
 id = "gemini-cli"
 adapter = "gemini"

@@ -681,7 +681,7 @@ fn decide_with_runner(
             &d,
             store,
             "isolation_unverified",
-            "No eligible reviewer has verified read-only isolation",
+            "No eligible reviewer has verified read-only isolation (AGY is blocked; enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
         ));
     };
     d.reviewer = Some(reviewer);
@@ -977,7 +977,7 @@ fn decide_with_runner(
                 &d,
                 store,
                 "isolation_unverified",
-                "No eligible reviewer has verified read-only isolation",
+                "No eligible reviewer has verified read-only isolation (AGY is blocked; enable another eligible CLI such as gemini-cli, claude-code, or codex-cli in config.toml)",
             ));
         }
         let (status, err_msg, _diag) = last_failure.unwrap_or((
