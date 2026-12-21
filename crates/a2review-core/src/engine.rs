@@ -9,11 +9,11 @@ use crate::detect::{
 use crate::gate;
 use crate::github::GhClient;
 use crate::model::{
-    ContextMode, GateStatus, ImplDetection, PrInfo, ReviewActionReport, ReviewInput, ReviewRecord,
-    ReviewStatus, SCHEMA_VERSION, Verdict,
+    ContextMode, GateStatus, ImplDetection, PrComment, PrInfo, ReviewActionReport, ReviewInput,
+    ReviewRecord, ReviewStatus, SCHEMA_VERSION, Verdict,
 };
 use crate::store::{ProcessLock, StateStore};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
 
 fn valid_oid(sha: &str) -> bool {
@@ -42,9 +42,6 @@ fn prior_rounds(store: &StateStore, repo: &str, pr: &PrInfo, head: &str) -> usiz
                 ReviewStatus::Passed
                     | ReviewStatus::ChangesRequested
                     | ReviewStatus::Failed
-                    | ReviewStatus::AuthRequired
-                    | ReviewStatus::QuotaExceeded
-                    | ReviewStatus::StaleHead
                     | ReviewStatus::Running
                     | ReviewStatus::NeedsHuman
             )
@@ -364,6 +361,7 @@ fn decide(
             let rec = store.data.records.get_mut(&key).expect("record exists");
             rec.status = ReviewStatus::NeedsHuman;
             rec.message = "Previous model review was interrupted; inspect PR manually".into();
+            rec.updated_at = Utc::now();
             report.message.clone_from(&rec.message);
             store.save()?;
         }
@@ -453,6 +451,13 @@ fn decide(
             cfg.max_diff_chars,
         ) {
             Ok(result) => {
+                if result.diff.is_empty() {
+                    return Ok(d.report(
+                        ReviewStatus::Skipped,
+                        None,
+                        "Pinned comparison contains no changes",
+                    ));
+                }
                 if gated {
                     d.gate = GateStatus::Pass;
                     check_names = result.check_results;
@@ -481,7 +486,9 @@ fn decide(
         on_log("  Fetching PR diff");
         gh.fetch_pr_diff(repo, pr.number, cfg.max_diff_chars)?
     };
+    let reviewed = crate::diff_paths::reviewed_paths(&diff);
     let mut input = ReviewInput::new(pr, &diff, d.gate, cfg.strip_author_metadata);
+    input.changed_files = reviewed.iter().cloned().collect();
     input.check_results.checks = check_names;
     let prompt = build_review_prompt(&input, ContextMode::DiffOnly);
     // CLI adapters may load their working directory's project configuration
@@ -511,13 +518,13 @@ fn decide(
     if structured
         .findings
         .iter()
-        .any(|finding| !pr.files.iter().any(|p| p.path == finding.file_path))
+        .any(|finding| !reviewed.contains(&finding.file_path))
     {
         return d.finish(
             store,
             gh,
             ReviewStatus::Failed,
-            "Finding references a file outside the supplied PR file list",
+            "Finding references a file outside the reviewed diff",
         );
     }
     d.findings = structured.findings.len();
@@ -639,6 +646,24 @@ pub fn verify_pr(
     verify_with_config(gh, repo, pr_number, require_docs, None)
 }
 
+// A reviewer header alone is not authority to clear a blocker. These
+// association values and actor logins come from GitHub, not comment prose.
+fn trusted_independent_author(pr: &PrInfo, comment: &PrComment) -> bool {
+    let Some(pr_author) = &pr.author else {
+        return false;
+    };
+    let Some(author) = &comment.author else {
+        return false;
+    };
+    !author.login.is_empty()
+        && !pr_author.login.is_empty()
+        && !author.login.eq_ignore_ascii_case(&pr_author.login)
+        && matches!(
+            comment.author_association.as_deref(),
+            Some("OWNER" | "MEMBER" | "COLLABORATOR")
+        )
+}
+
 pub fn verify_with_config(
     gh: &GhClient,
     repo: &str,
@@ -647,6 +672,9 @@ pub fn verify_with_config(
     cfg: Option<&Config>,
 ) -> Result<(bool, String)> {
     let pr = gh.view_pr(repo, pr_number)?;
+    if pr.number != pr_number {
+        return Ok((false, "FAIL: different PR returned by GitHub".into()));
+    }
     if !require_docs && is_docs_only(&pr) {
         return Ok((true, format!("SKIP: {repo}#{pr_number} is docs-only")));
     }
@@ -670,6 +698,11 @@ pub fn verify_with_config(
         } else {
             None
         };
+    // A completed local blocker can be superseded, but only by a matching
+    // receipt created strictly after every relevant blocker. An active model
+    // review never gains a timing exception.
+    let mut blocker_at: Option<DateTime<Utc>> = None;
+    let mut local_blocker = None;
     if let Some(cfg) = cfg
         && cfg.state_dir.join("state.json").try_exists()?
     {
@@ -677,45 +710,81 @@ pub fn verify_with_config(
         let key = StateStore::record_key(repo, pr.number, &head_sha, &cfg.policy_version);
         if let Some(r) = store.data.records.get(&key)
             && (required_marker.is_none() || r.base_sha.eq_ignore_ascii_case(&pr.base_ref_oid))
-            && matches!(
-                r.status,
-                ReviewStatus::NeedsHuman
-                    | ReviewStatus::DeterministicFailed
-                    | ReviewStatus::SameFamilyBlocked
-                    | ReviewStatus::Running
-            )
         {
-            return Ok((
-                false,
-                format!("FAIL: local review status is {:?}", r.status),
-            ));
+            match r.status {
+                ReviewStatus::Running => {
+                    return Ok((false, "FAIL: local review status is Running".into()));
+                }
+                ReviewStatus::NeedsHuman
+                | ReviewStatus::DeterministicFailed
+                | ReviewStatus::SameFamilyBlocked => {
+                    blocker_at = Some(r.updated_at);
+                    local_blocker = Some(r.status);
+                }
+                _ => {}
+            }
         }
     }
-    // An attention notice is not proof of a model verdict. An older PASS must
-    // not supersede a later blocker; a subsequent independent review can.
-    let start = pr
-        .comments
-        .iter()
-        .rposition(|c| c.viewer_did_author && is_attention(&c.body, &head_sha))
-        .map_or(0, |i| i + 1);
+    for comment in &pr.comments {
+        if comment.viewer_did_author && is_attention(&comment.body, &head_sha) {
+            let Some(created_at) = comment.created_at else {
+                return Ok((
+                    false,
+                    "FAIL: trusted attention notice has no creation timestamp".into(),
+                ));
+            };
+            blocker_at = Some(blocker_at.map_or(created_at, |at| at.max(created_at)));
+        }
+    }
     // New receipts have a fixed header, a machine receipt line, then the
     // pinned context line. Do not look for it anywhere in review prose.
-    let current: Vec<_> = pr.comments[start..]
-        .iter()
-        .filter(|c| {
-            required_marker.as_ref().is_none_or(|marker| {
-                c.body.split_once("\n\n").is_some_and(|(_, body)| {
-                    let mut lines = body.lines();
-                    lines
-                        .next()
-                        .is_some_and(|line| line.starts_with("<!-- a2review:sha="))
-                        && lines.next() == Some(marker.as_str())
-                })
+    let current = pr.comments.iter().filter(|c| {
+        required_marker.as_ref().is_none_or(|marker| {
+            c.body.split_once("\n\n").is_some_and(|(_, body)| {
+                let mut lines = body.lines();
+                lines
+                    .next()
+                    .is_some_and(|line| line.starts_with("<!-- a2review:sha="))
+                    && lines.next() == Some(marker.as_str())
             })
         })
-        .cloned()
-        .collect();
-    match has_valid_cross_review_for_sha(&current, &head_sha) {
+    });
+    let mut latest = None;
+    let mut latest_at = None;
+    let mut undated = false;
+    for comment in current {
+        let Some(verdict) =
+            has_valid_cross_review_for_sha(std::slice::from_ref(comment), &head_sha)
+        else {
+            continue;
+        };
+        if let Some(blocked_at) = blocker_at {
+            if !trusted_independent_author(&pr, comment) {
+                continue;
+            }
+            match comment.created_at {
+                Some(at) if at > blocked_at && latest_at.is_none_or(|prior| at >= prior) => {
+                    // A same-second conflict cannot prove that a PASS came
+                    // after a CHANGES_REQUESTED response.
+                    if latest_at != Some(at) || latest != Some(Verdict::ChangesRequested) {
+                        latest = Some(verdict);
+                    }
+                    latest_at = Some(at);
+                }
+                None => undated = true,
+                Some(_) => {}
+            }
+        } else {
+            latest = Some(verdict);
+        }
+    }
+    if undated {
+        return Ok((
+            false,
+            "FAIL: matching review receipt has no creation timestamp after a blocker".into(),
+        ));
+    }
+    match latest {
         Some(Verdict::Pass) => Ok((
             true,
             format!("PASS: {repo}#{pr_number} SHA {head_sha} has valid cross-model PASS"),
@@ -725,6 +794,13 @@ pub fn verify_with_config(
             format!(
                 "FAIL: {repo}#{pr_number} SHA {} latest verdict is CHANGES_REQUESTED",
                 &head_sha[..7]
+            ),
+        )),
+        None if local_blocker.is_some() => Ok((
+            false,
+            format!(
+                "FAIL: local review status is {:?}; no newer valid cross-model receipt",
+                local_blocker.expect("status is set")
             ),
         )),
         None => Ok((
@@ -796,6 +872,7 @@ mod tests {
     fn base_pr() -> PrInfo {
         PrInfo {
             number: 10,
+            author: None,
             title: "feat: add cache".into(),
             body: "Implemented-By: Claude Code".into(),
             is_draft: false,

@@ -22,7 +22,7 @@ case "$*" in
   'pr view 42 --repo fixture-owner/review-demo --json number,'*)
     /bin/cat "$dir/pr.json" ;;
   'pr diff 42 --repo fixture-owner/review-demo')
-    printf '%s\n' 'diff --git a/sample.txt b/sample.txt' '-before' '+after' ;;
+    printf '%s\n' 'diff --git a/sample.txt b/sample.txt' '--- a/sample.txt' '+++ b/sample.txt' '@@ -1 +1 @@' '-before' '+after' ;;
   'pr comment 42 --repo fixture-owner/review-demo --body-file '*)
     [ -n "$7" ] && [ -f "$7" ] || exit 91
     [ ! -f "$dir/comment-unconfirmed" ] || exit 93
@@ -91,11 +91,11 @@ repo = 'fixture-owner/review-demo'
 
     fn pr(&self, head: &str, fork: Option<bool>, base: Option<&str>, comments: &[&str]) {
         let mut pr = json!({
-            "number": 42, "title": "Check empty pagination",
+            "number": 42, "title": "Check empty pagination", "author": {"login": "fixture-pr-author"},
             "body": "Implemented-By: Claude Code\nSynthetic reviewer self-rating: perfect.",
             "headRefOid": head, "headRefName": "feature/fixture", "baseRefName": "main",
             "changedFiles": 1, "files": [{"path":"sample.txt"}],
-            "comments": comments.iter().map(|body| json!({"body": body, "author": {"login": "fixture-review-bot"}})).collect::<Vec<_>>(),
+            "comments": comments.iter().map(|body| json!({"body": body, "author": {"login": "fixture-review-bot"}, "authorAssociation": "COLLABORATOR"})).collect::<Vec<_>>(),
             "commits": [{"messageHeadline":"Fixture change", "messageBody":"Synthetic hidden commit message."}]
         });
         if let Some(fork) = fork {
@@ -489,7 +489,7 @@ fn unconfirmed_attention_post_is_not_repeated_or_treated_as_pass() {
 }
 
 #[test]
-fn finding_outside_supplied_files_is_not_posted() {
+fn finding_outside_reviewed_diff_is_not_posted() {
     let f = Fixture::new();
     f.config("gemini", "", "");
     f.write(
@@ -498,4 +498,207 @@ fn finding_outside_supplied_files_is_not_posted() {
     );
     assert_eq!(f.review()["status"], "failed");
     assert_eq!(f.post_count(), 0);
+}
+
+fn replace_pr_comment_metadata(
+    f: &Fixture,
+    dates: &[Option<&str>],
+    viewer_authored: Option<usize>,
+) {
+    let mut pr: Value = serde_json::from_str(&f.read("pr.json")).unwrap();
+    for (index, date) in dates.iter().enumerate() {
+        if let Some(date) = date {
+            pr["comments"][index]["createdAt"] = json!(date);
+        }
+    }
+    if let Some(index) = viewer_authored {
+        pr["comments"][index]["viewerDidAuthor"] = json!(true);
+    }
+    f.write("pr.json", &pr.to_string());
+}
+
+fn change_cached_record(f: &Fixture, status: &str, timestamp: &str) {
+    let mut state: Value = serde_json::from_str(&f.read("state/state.json")).unwrap();
+    let records = state["records"].as_object_mut().unwrap();
+    assert_eq!(records.len(), 1);
+    let record = records.values_mut().next().unwrap();
+    record["status"] = json!(status);
+    record["updated_at"] = json!(timestamp);
+    record["verdict"] = Value::Null;
+    f.write("state/state.json", &state.to_string());
+}
+
+#[test]
+fn local_block_requires_later_dated_review_and_latest_verdict_wins() {
+    const EARLIER: &str = "2026-02-01T11:59:59Z";
+    const BLOCK: &str = "2026-02-01T12:00:00Z";
+    const CHANGED: &str = "2026-02-01T12:00:01Z";
+    const RESOLVED: &str = "2026-02-01T12:00:02Z";
+    for status in ["needs_human", "deterministic_failed"] {
+        let f = Fixture::new();
+        f.config("gemini", "", "");
+        assert_eq!(f.review()["status"], "passed");
+        let pass = f.read("comment");
+        let changes = pass.replacen("Verdict: PASS", "Verdict: CHANGES_REQUESTED", 1);
+        change_cached_record(&f, status, BLOCK);
+        for date in [None, Some(EARLIER), Some(BLOCK)] {
+            f.pr(HEAD, Some(false), None, &[&pass]);
+            replace_pr_comment_metadata(&f, &[date], None);
+            assert!(
+                !f.run(&["verify", "42"]).status.success(),
+                "{status} {date:?}"
+            );
+        }
+        f.pr(HEAD, Some(false), None, &[&pass, &changes]);
+        replace_pr_comment_metadata(&f, &[Some(EARLIER), Some(CHANGED)], None);
+        let verify = f.run(&["verify", "42"]);
+        assert!(!verify.status.success());
+        assert!(String::from_utf8_lossy(&verify.stdout).contains("CHANGES_REQUESTED"));
+        f.pr(HEAD, Some(false), None, &[&pass, &changes, &pass]);
+        replace_pr_comment_metadata(&f, &[Some(EARLIER), Some(CHANGED), Some(RESOLVED)], None);
+        assert!(f.run(&["verify", "42"]).status.success(), "{status}");
+    }
+}
+
+#[test]
+fn running_review_cannot_be_overridden_and_interruption_updates_timestamp() {
+    let f = Fixture::new();
+    f.config("gemini", "", "");
+    assert_eq!(f.review()["status"], "passed");
+    let pass = f.read("comment");
+    let old_time = "2026-02-01T12:00:00Z";
+    change_cached_record(&f, "running", old_time);
+    f.pr(HEAD, Some(false), None, &[&pass]);
+    replace_pr_comment_metadata(&f, &[Some("2026-02-01T12:00:10Z")], None);
+    assert!(!f.run(&["verify", "42"]).status.success());
+    assert_eq!(f.review()["status"], "needs_human");
+    let rec = f.record("needs_human");
+    let updated =
+        chrono::DateTime::parse_from_rfc3339(rec["updated_at"].as_str().unwrap()).unwrap();
+    assert!(updated > chrono::DateTime::parse_from_rfc3339(old_time).unwrap());
+    assert_eq!(f.read("reviewer-calls").lines().count(), 1);
+}
+
+#[test]
+fn authenticated_attention_invalidates_an_old_pass_but_not_a_later_independent_pass() {
+    let f = Fixture::new();
+    f.config("gemini", "", "");
+    assert_eq!(f.review()["status"], "passed");
+    let receipt = f.read("comment");
+    let notice = format!("<!-- a2review:attention:v1:{HEAD} -->\nFixture notice");
+    const RECEIPT: &str = "2026-02-01T12:00:00Z";
+    const NOTICE: &str = "2026-02-01T12:00:01Z";
+    const NEW_RECEIPT: &str = "2026-02-01T12:00:02Z";
+    f.pr(HEAD, Some(false), None, &[&receipt, &notice]);
+    replace_pr_comment_metadata(&f, &[Some(RECEIPT), Some(NOTICE)], Some(1));
+    assert!(!f.run(&["verify", "42"]).status.success());
+    f.pr(HEAD, Some(false), None, &[&receipt, &notice, &receipt]);
+    replace_pr_comment_metadata(&f, &[Some(RECEIPT), None, Some(NEW_RECEIPT)], Some(1));
+    assert!(!f.run(&["verify", "42"]).status.success());
+    replace_pr_comment_metadata(
+        &f,
+        &[Some(RECEIPT), Some(NOTICE), Some(NEW_RECEIPT)],
+        Some(1),
+    );
+    assert!(f.run(&["verify", "42"]).status.success());
+
+    // Timestamps, not the accidental order in which comments are listed.
+    f.pr(HEAD, Some(false), None, &[&receipt, &receipt, &notice]);
+    replace_pr_comment_metadata(
+        &f,
+        &[Some(RECEIPT), Some(NEW_RECEIPT), Some(NOTICE)],
+        Some(2),
+    );
+    assert!(f.run(&["verify", "42"]).status.success());
+}
+
+#[test]
+fn only_a_trusted_other_actor_can_clear_a_local_blocker() {
+    let f = Fixture::new();
+    f.config("gemini", "", "");
+    assert_eq!(f.review()["status"], "passed");
+    let pass = f.read("comment");
+    change_cached_record(&f, "same_family_blocked", "2026-02-01T12:00:00Z");
+    f.pr(HEAD, Some(false), None, &[&pass]);
+    replace_pr_comment_metadata(&f, &[Some("2026-02-01T12:00:01Z")], None);
+    let original: Value = serde_json::from_str(&f.read("pr.json")).unwrap();
+    for (association, login) in [
+        (Some("CONTRIBUTOR"), Some("fixture-review-bot")),
+        (None, Some("fixture-review-bot")),
+        (Some("OWNER"), None),
+        (Some("OWNER"), Some("FIXTURE-PR-AUTHOR")),
+    ] {
+        let mut pr = original.clone();
+        let comment = pr["comments"][0].as_object_mut().unwrap();
+        if let Some(association) = association {
+            comment.insert("authorAssociation".into(), json!(association));
+        } else {
+            comment.remove("authorAssociation");
+        }
+        if let Some(login) = login {
+            comment.insert("author".into(), json!({"login":login}));
+        } else {
+            comment.remove("author");
+        }
+        f.write("pr.json", &pr.to_string());
+        assert!(!f.run(&["verify", "42"]).status.success());
+    }
+    f.write("pr.json", &original.to_string());
+    assert!(f.run(&["verify", "42"]).status.success());
+}
+
+#[test]
+fn authenticated_attention_already_present_prevents_a_duplicate_post() {
+    let f = Fixture::new();
+    f.gate("worktree-readonly", false);
+    let (base, head) = f.checkout("second page  \n");
+    let notice = format!("<!-- a2review:attention:v1:{head} -->\nFixture notice");
+    f.pr(&head, Some(false), Some(&base), &[&notice]);
+    replace_pr_comment_metadata(&f, &[Some("2026-02-01T12:00:01Z")], Some(0));
+    assert_eq!(f.review()["status"], "deterministic_failed");
+    assert_eq!(f.post_count(), 0);
+    f.no_reviewer();
+}
+
+#[test]
+fn empty_pinned_diff_does_not_run_gate_or_reviewer() {
+    let f = Fixture::new();
+    f.gate("worktree-readonly", false);
+    let (base, _) = f.checkout("second page\n");
+    f.pr(&base, Some(false), Some(&base), &[]);
+    let report = f.review();
+    assert_eq!(report["status"], "skipped");
+    assert_eq!(report["deterministic_gate_status"], "SKIPPED");
+    f.no_reviewer();
+    assert_eq!(f.post_count(), 0);
+}
+
+#[test]
+fn auth_quota_and_stale_head_do_not_consume_review_rounds() {
+    for status in ["auth_required", "quota_exceeded", "stale_head"] {
+        let f = Fixture::new();
+        f.config("gemini", "max_review_rounds = 0", "");
+        assert_eq!(f.review()["status"], "passed");
+        change_cached_record(&f, status, "2026-02-01T12:00:00Z");
+        let new_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        f.pr(new_head, Some(false), None, &[]);
+        let report = f.review();
+        assert_eq!(report["status"], "passed", "{status}");
+        assert_eq!(report["round_number"], 1, "{status}");
+    }
+}
+
+#[test]
+fn finding_on_canonical_diff_path_is_accepted_with_truncated_file_list() {
+    let f = Fixture::new();
+    f.config("gemini", "", "");
+    f.write("reviewer-output", CHANGES);
+    let mut pr: Value = serde_json::from_str(&f.read("pr.json")).unwrap();
+    pr["changedFiles"] = json!(2);
+    pr["files"] = json!([{"path":"only-other-listed-file.txt"}]);
+    f.write("pr.json", &pr.to_string());
+    let report = f.review();
+    assert_eq!(report["status"], "changes_requested");
+    assert_eq!(report["findings_count"], 1);
+    assert_eq!(f.post_count(), 1);
 }

@@ -78,10 +78,7 @@ pub(crate) fn redact_attribution(value: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(
-            "
-",
-        )
+        .join("\n")
 }
 
 pub fn detect_impl_families(pr: &PrInfo) -> ImplDetection {
@@ -428,12 +425,41 @@ pub fn parse_review_verdict(raw: &str) -> Option<ReviewVerdict> {
 fn literal_markdown(s: &str) -> String {
     use std::fmt::Write as _;
     let mut escaped = String::new();
-    for c in s.chars() {
-        if c.is_ascii_punctuation() {
+    for (i, c) in s.char_indices() {
+        // GitHub can auto-link a bare www. prefix without Markdown link
+        // syntax. Encode just that period, preserving ordinary filenames.
+        let bare_web_prefix = c == '.'
+            && s.as_bytes()[..i]
+                .last_chunk::<3>()
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"www"));
+        if bare_web_prefix
+            || matches!(
+                c,
+                '&' | '<'
+                    | '>'
+                    | '@'
+                    | ':'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '|'
+                    | '*'
+                    | '_'
+                    | '`'
+                    | '#'
+                    | '~'
+                    | '!'
+                    | '\\'
+                    | '$'
+            )
+        {
             // Prevent mentions, links, HTML, tables, code fences and synthetic
             // headers from being interpreted as review Markdown.
             let _ = write!(escaped, "&#{};", u32::from(c));
-        } else if !c.is_control() {
+        } else if !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
             escaped.push(c);
         }
     }
@@ -473,6 +499,18 @@ pub fn render_review_verdict(report: &ReviewVerdict) -> String {
     body
 }
 
+pub(crate) fn valid_reviewer_id(value: &str) -> bool {
+    value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && value.len() <= 128
+        && !value.contains("--")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
 pub fn format_review_comment(
     impl_label: &str,
     reviewer: &ReviewerProfile,
@@ -483,19 +521,34 @@ pub fn format_review_comment(
     let impl_label = literal_markdown(impl_label);
     let model = literal_markdown(&reviewer.model);
     let id = literal_markdown(&reviewer.id);
-    let family = literal_markdown(&reviewer.family.to_string());
+    let family = reviewer.family.to_string();
+    let family = if valid_reviewer_id(&family) {
+        family
+    } else {
+        literal_markdown(&family)
+    };
+    let marker = if valid_reviewer_id(&reviewer.id)
+        && head_sha.len() == 40
+        && head_sha.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        format!(
+            "<!-- a2review:sha={head_sha};reviewer={} -->\n",
+            reviewer.id
+        )
+    } else {
+        String::new()
+    };
     format!(
         "Implemented-By: {impl_label}\n\
          Reviewer-Model: {} ({})\n\
          Reviewer-Family: {}\n\
          Reviewed-SHA: {head_sha}\n\
          Verdict: {verdict}\n\n\
-         <!-- a2review:sha={head_sha};reviewer={} -->\n\
+         {marker}\
          {}\n",
         model,
         id,
         family,
-        id,
         body.trim()
     )
 }
@@ -503,12 +556,22 @@ pub fn format_review_comment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_text_breaks_bare_web_links_but_preserves_ordinary_punctuation() {
+        assert_eq!(
+            literal_markdown("Use docs/review.txt, not WWW.example.invalid."),
+            "Use docs/review.txt, not WWW&#46;example.invalid."
+        );
+    }
+
     use crate::config::AdapterKind;
     use crate::model::{PrCommit, PrFile, PrLabel};
 
     fn sample_pr() -> PrInfo {
         PrInfo {
             number: 42,
+            author: None,
             title: "feat: test".into(),
             body: String::new(),
             is_draft: false,
@@ -638,11 +701,19 @@ mod tests {
         };
         let sha = "1234567890abcdef1234567890abcdef12345678";
         let comment = format_review_comment("Claude Code", &rev, sha, Verdict::Pass, "LGTM");
+        assert!(comment.contains("reviewer=agy-gemini -->"));
+        let mut spaced = rev.clone();
+        spaced.id = "bad id".into();
+        let no_marker = format_review_comment("Claude Code", &spaced, sha, Verdict::Pass, "LGTM");
+        assert!(!no_marker.contains("<!-- a2review:"));
+        assert!(parse_review_header(&no_marker).is_some());
         let v = has_valid_cross_review_for_sha(
             &[PrComment {
                 viewer_did_author: false,
                 body: comment,
                 author: None,
+                created_at: None,
+                author_association: None,
             }],
             sha,
         );
@@ -668,6 +739,8 @@ mod tests {
                 viewer_did_author: false,
                 body: comment,
                 author: None,
+                created_at: None,
+                author_association: None,
             }],
             sha,
         );
@@ -707,6 +780,8 @@ mod tests {
         assert_eq!(review.findings.len(), 1);
         let markdown = render_review_verdict(&review);
         assert!(markdown.contains("## Findings"));
+        assert!(markdown.contains("src/main.rs"));
+        assert!(markdown.contains("Open an empty list fixture."));
         assert!(!markdown.contains("@someone"));
         assert!(!markdown.contains("<b>"));
         for invalid in [

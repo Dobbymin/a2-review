@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod config;
 pub mod daemon;
 pub mod detect;
+mod diff_paths;
 pub mod engine;
 pub mod gate;
 pub mod github;

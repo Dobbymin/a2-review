@@ -180,6 +180,15 @@ fn valid_reviewer_family(family: &ModelFamily) -> bool {
 
 impl Config {
     pub fn validate_reviewer_policies(&self) -> Result<()> {
+        let mut reviewer_ids = std::collections::BTreeSet::new();
+        if self.reviewers.iter().any(|reviewer| {
+            !crate::detect::valid_reviewer_id(&reviewer.id)
+                || !reviewer_ids.insert(reviewer.id.as_str())
+        }) {
+            return Err(A2ReviewError::Config(
+                "reviewer IDs must be unique, non-empty ASCII letters, digits, or -_.".into(),
+            ));
+        }
         if self
             .reviewers
             .iter()
@@ -820,6 +829,22 @@ pub fn set_repo_context(path: &Path, settings: NewRepo<'_>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewer_ids_are_safe_and_unique() {
+        let path = Path::new("fixture.toml");
+        let mut cfg = Config::parse(path, &default_config_toml(None, None)).unwrap();
+        let valid_id = cfg.reviewers[0].id.clone();
+        for invalid in ["", "wrong id", "id/other", "id:other", "reviewer\nresult"] {
+            cfg.reviewers[0].id = invalid.into();
+            assert!(cfg.validate_reviewer_policies().is_err());
+        }
+        cfg.reviewers[0].id = valid_id;
+        cfg.reviewers[1].id = cfg.reviewers[0].id.clone();
+        assert!(cfg.validate_reviewer_policies().is_err());
+        cfg.reviewers[1].id = "reviewer-2_b.v1".into();
+        assert!(cfg.validate_reviewer_policies().is_ok());
+    }
 
     #[test]
     fn custom_reviewer_families_cannot_alias_builtins_or_noncanonical_ids() {

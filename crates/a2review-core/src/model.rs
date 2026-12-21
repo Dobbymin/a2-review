@@ -192,6 +192,8 @@ pub struct ReviewVerdict {
 pub struct PrInfo {
     pub number: u64,
     #[serde(default)]
+    pub author: Option<PrAuthor>,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub body: String,
@@ -235,6 +237,10 @@ pub struct PrFile {
 pub struct PrComment {
     #[serde(default, rename = "viewerDidAuthor")]
     pub viewer_did_author: bool,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default, rename = "authorAssociation")]
+    pub author_association: Option<String>,
     #[serde(default)]
     pub body: String,
     #[serde(default)]

@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::process::{Command, Stdio};
 
-const PR_JSON_FIELDS: &str = "number,title,body,isDraft,isCrossRepository,headRefOid,headRefName,baseRefOid,baseRefName,changedFiles,labels,files,comments,commits";
+const PR_JSON_FIELDS: &str = "number,author,title,body,isDraft,isCrossRepository,headRefOid,headRefName,baseRefOid,baseRefName,changedFiles,labels,files,comments,commits";
 const GITHUB_HOST: &str = "github.com";
 const REPOSITORIES_ENDPOINT: &str =
     "user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100";
@@ -299,6 +299,7 @@ fn valid_login(login: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -316,9 +317,18 @@ mod tests {
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&dir).unwrap();
-            let executable = dir.join("gh");
-            fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut script_file = tempfile::NamedTempFile::new_in(&dir).unwrap();
+            writeln!(script_file, "#!/bin/sh\n{script}").unwrap();
+            script_file
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+            // Do not publish the executable pathname while the inode is open
+            // for writing; an overlapping fork/exec may otherwise see ETXTBSY.
+            script_file
+                .into_temp_path()
+                .persist(dir.join("gh"))
+                .unwrap();
             Self { dir }
         }
 

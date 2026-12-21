@@ -65,6 +65,25 @@ fn classify_failure(stderr_and_stdout: &str) -> ReviewStatus {
     }
 }
 
+// Scan the trusted template, never the values inserted into it.
+fn expand_adapter_arg(template: &str, values: &[(&str, &str)]) -> String {
+    let mut remaining = template;
+    let mut expanded = String::new();
+    while let Some(index) = remaining.find("{{") {
+        expanded.push_str(&remaining[..index]);
+        remaining = &remaining[index..];
+        if let Some((key, value)) = values.iter().find(|(key, _)| remaining.starts_with(key)) {
+            expanded.push_str(value);
+            remaining = &remaining[key.len()..];
+        } else {
+            expanded.push_str("{{");
+            remaining = &remaining[2..];
+        }
+    }
+    expanded.push_str(remaining);
+    expanded
+}
+
 pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
     let prompt_file = match tempfile::NamedTempFile::new().and_then(|mut file| {
         file.write_all(prompt.as_bytes())?;
@@ -146,10 +165,15 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 .args_template
                 .iter()
                 .map(|a| {
-                    a.replace("{{model}}", &profile.model)
-                        .replace("{{prompt}}", prompt)
-                        .replace("{{prompt_file}}", &pf)
-                        .replace("{{work_dir}}", &wd)
+                    expand_adapter_arg(
+                        a,
+                        &[
+                            ("{{model}}", &profile.model),
+                            ("{{prompt}}", prompt),
+                            ("{{prompt_file}}", &pf),
+                            ("{{work_dir}}", &wd),
+                        ],
+                    )
                 })
                 .collect();
             (b, resolved)
@@ -341,6 +365,19 @@ mod tests {
     use crate::model::ModelFamily;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::fs;
+
+    #[test]
+    fn adapter_substitution_does_not_rescan_values() {
+        let values = [
+            ("{{model}}", "model {{prompt}}"),
+            ("{{prompt}}", "fixture {{work_dir}}"),
+            ("{{work_dir}}", "directory"),
+        ];
+        assert_eq!(
+            expand_adapter_arg("{{model}}/{{prompt}}/{{unknown}}/{{work_dir}}", &values),
+            "model {{prompt}}/fixture {{work_dir}}/{{unknown}}/directory",
+        );
+    }
 
     #[test]
     fn prompt_keeps_body_and_model_attribution_outside_json_payload() {

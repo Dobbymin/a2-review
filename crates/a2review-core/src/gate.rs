@@ -241,7 +241,7 @@ mod supported {
             })
             .ok_or_else(|| failure("exact base/head must have a single common merge base"))?;
 
-        let diff = |whitespace: bool| {
+        let diff_command = |whitespace: bool| {
             let mut cmd = git(temp);
             cmd.arg("-C").arg(&worktree).args([
                 "diff",
@@ -258,29 +258,36 @@ mod supported {
             cmd.args([merge_sha, head, "--"]);
             cmd
         };
+        let output = run_git(
+            diff_command(false),
+            deadline,
+            max_diff_chars.saturating_mul(4).min(MAX_DIFF_BYTES),
+        )?;
+        if output.code != Some(0) {
+            return Err(failure("could not read the exact pinned review diff"));
+        }
+        let diff = String::from_utf8_lossy(&output.stdout).into_owned();
+        if diff.chars().count() > max_diff_chars {
+            return Err(failure("pinned diff exceeds max_diff_chars"));
+        }
+        if diff.is_empty() {
+            // The diff succeeded and there is nothing to check or review.
+            return Ok(GateOutcome {
+                diff,
+                check_results: Vec::new(),
+            });
+        }
         let mut check_results = Vec::new();
         for check in &repo.deterministic_checks {
             match check {
                 DeterministicCheck::DiffWhitespace => {
-                    match run_git(diff(true), deadline, 0)?.code {
+                    match run_git(diff_command(true), deadline, 0)?.code {
                         Some(0) => check_results.push("diff-whitespace: PASS".to_string()),
                         Some(2) => return Err(failure("diff-whitespace found whitespace errors")),
                         _ => return Err(failure("diff-whitespace could not complete")),
                     }
                 }
             }
-        }
-        let output = run_git(
-            diff(false),
-            deadline,
-            max_diff_chars.saturating_mul(4).min(MAX_DIFF_BYTES),
-        )?;
-        if output.code != Some(0) || output.stdout.is_empty() {
-            return Err(failure("could not read the exact pinned review diff"));
-        }
-        let diff = String::from_utf8_lossy(&output.stdout).into_owned();
-        if diff.chars().count() > max_diff_chars {
-            return Err(failure("pinned diff exceeds max_diff_chars"));
         }
         // Both metadata and its worktree live inside this private temporary
         // directory; RAII removes them without modifying the source clone.

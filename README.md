@@ -97,13 +97,16 @@ worktrees, shallow/partial clones and alternate object stores are unsupported.
 Sync the exact PR base and head separately; A2Review does not fetch them.
 It reads the pinned diff in a private no-checkout worktree and never runs PR
 code or loads PR tool configuration. The trusted reviewer adapter runs from
-an empty directory, not an OS sandbox. Live bounded reviewer capture is
+an empty directory, not an OS sandbox. Custom adapter placeholders are
+expanded once. Pass any substituted input as a distinct argument or a prompt
+file; do not interpolate it into a shell script. Live bounded reviewer capture is
 supported on macOS and Linux; worktree mode also requires system Git.
 
 Checks do not run shell commands and cannot be combined with `diff-only` or
 `allow_fork_prs = true`. Use diff-only for opted-in fork reviews. The gate is
 `SKIPPED` when checks are unconfigured or in a dry run. Missing prerequisites
-still block live worktree review. To re-evaluate the same commit after fixing
+still block live worktree review. A successful empty comparison skips both
+the check and the model. To re-evaluate the same commit after fixing
 a failed prerequisite, increment `policy_version`. This does not reset the
 round limit or resend an attention notice for the same SHA.
 
@@ -115,6 +118,11 @@ If GitHub does not confirm a comment attempt, inspect the PR manually: an
 ambiguous POST is not automatically repeated. Neither notice satisfies
 `verify`. Configured worktree review decisions and receipts also bind the
 pinned base commit. An earlier base is not evidence for the current comparison.
+A completed blocker can be cleared by a valid independent receipt created
+strictly after the local blocker and any authenticated (own-account) notice.
+GitHub must identify its author as an owner, member, or collaborator, and the
+author must be different from the PR author.
+A running review or a missing timestamp cannot establish that ordering.
 Legacy diff-only verification checks format, family, verdict and HEAD, not
 comment author identity. Headers are not identity attestations; enforce
 trusted reviewer identity through repository policy.
