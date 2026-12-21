@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/a2review-core",
+    "crates/a2review-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A2Review (Auto to Review & AI to Review) — Automated cross-model AI Agent PR code reviewer"
+repository = "https://github.com/Dobbymin/a2-review"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
