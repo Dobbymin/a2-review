@@ -29,7 +29,15 @@ impl Default for StateData {
 }
 
 pub struct ProcessLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // End this tick's lock even if a child is between fork and exec and
+        // temporarily holds a duplicate descriptor. Closing alone can defer it.
+        let _ = self.file.unlock();
+    }
 }
 
 impl ProcessLock {
@@ -44,7 +52,7 @@ impl ProcessLock {
             .truncate(false)
             .open(lock_path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self { file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(A2ReviewError::Io(e)),
         }
@@ -118,9 +126,14 @@ mod tests {
         assert!(first.is_some());
         let second = ProcessLock::try_acquire(&lock_path).unwrap();
         assert!(second.is_none());
+        // A child concurrently starting can temporarily inherit a descriptor for
+        // the same open file description until exec closes it. Model that
+        // deterministically rather than depending on the scheduler.
+        let inherited = first.as_ref().unwrap().file.try_clone().unwrap();
         drop(first);
         let third = ProcessLock::try_acquire(&lock_path).unwrap();
         assert!(third.is_some());
+        drop(inherited);
         drop(third);
         let _ = fs::remove_dir_all(dir);
     }

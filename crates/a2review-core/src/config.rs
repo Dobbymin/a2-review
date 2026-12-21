@@ -1,7 +1,10 @@
 use crate::model::{ContextMode, ModelFamily};
 use crate::{A2ReviewError, Result};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -119,12 +122,20 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            A2ReviewError::Config(format!("failed to read {}: {e}", path.display()))
-        })?;
-        let mut cfg: Self = toml::from_str(&raw).map_err(|e| {
-            A2ReviewError::Config(format!("failed to parse {}: {e}", path.display()))
-        })?;
+        let raw = fs::read_to_string(path).map_err(|e| file_error(path, "read", e))?;
+        Self::parse(path, &raw)
+    }
+
+    pub fn load_optional(path: &Path) -> Result<Option<Self>> {
+        match fs::read_to_string(path) {
+            Ok(raw) => Self::parse(path, &raw).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(file_error(path, "read", e)),
+        }
+    }
+
+    fn parse(path: &Path, raw: &str) -> Result<Self> {
+        let mut cfg: Self = toml::from_str(raw).map_err(|e| file_error(path, "parse", e))?;
         cfg.state_dir = expand_tilde(&cfg.state_dir);
         for repo in &mut cfg.repos {
             if let Some(p) = &repo.local_path {
@@ -135,15 +146,7 @@ impl Config {
     }
 }
 
-pub fn default_config_toml(repo: Option<&str>, local_path: Option<&str>) -> String {
-    let repo_str = repo.unwrap_or("owner/repo");
-    let local_line = match local_path {
-        Some(p) => format!("local_path = \"{p}\""),
-        None => "# local_path = \"/path/to/local/checkout\" # required only for worktree-readonly"
-            .to_string(),
-    };
-    format!(
-        r#"# A2Review configuration (Auto to Review & AI to Review)
+const DEFAULT_CONFIG: &str = r#"# A2Review configuration (Auto to Review & AI to Review)
 policy_version = "v1"
 gh_bin = "gh"
 poll_interval_secs = 60
@@ -190,15 +193,25 @@ enabled = true
 # [[reviewers]]
 # id = "my-local-llm"
 # adapter = "custom"
-# family = {{ custom = "local-llama" }}
+# family = { custom = "local-llama" }
 # model = "qwen3-coder"
 # bin = "my-cli"
 # args_template = ["review", "--model", "{{model}}", "--prompt-file", "{{prompt_file}}"]
 # timeout_secs = 300
 # enabled = false
 
-[[repos]]
-repo = "{repo_str}"
+"#;
+
+pub fn default_config_toml(repo: Option<&str>, local_path: Option<&str>) -> String {
+    let repo_str = Value::from(repo.unwrap_or("owner/repo"));
+    let local_line = match local_path {
+        Some(p) => format!("local_path = {}", Value::from(p)),
+        None => "# local_path = \"/path/to/local/checkout\" # required only for worktree-readonly"
+            .to_string(),
+    };
+    format!(
+        r#"{DEFAULT_CONFIG}[[repos]]
+repo = {repo_str}
 {local_line}
 context_mode = "diff-only" # "diff-only" (safe default) or "worktree-readonly"
 allowed_reviewers = []     # empty = allow all enabled cross-model reviewers
@@ -209,6 +222,369 @@ enabled = true
     )
 }
 
+/// A new repository, or explicit replacement settings for an existing repository.
+pub struct NewRepo<'a> {
+    pub repo: &'a str,
+    pub context_mode: ContextMode,
+    pub local_path: Option<&'a Path>,
+}
+
+pub fn is_repo_slug(slug: &str) -> bool {
+    let Some((owner, name)) = slug.split_once('/') else {
+        return false;
+    };
+    owner.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && owner.ends_with(|c: char| c.is_ascii_alphanumeric())
+        // GitHub appends an underscore and a shortcode to Enterprise Managed User names.
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_slug(slug: &str) -> Result<()> {
+    if !is_repo_slug(slug) {
+        return Err(A2ReviewError::Config("expected GitHub owner/repo".into()));
+    }
+    Ok(())
+}
+
+impl NewRepo<'_> {
+    fn validate(&self) -> Result<()> {
+        validate_slug(self.repo)?;
+        if self.context_mode == ContextMode::WorktreeReadonly && self.local_path.is_none() {
+            return Err(A2ReviewError::Config(
+                "worktree-readonly requires a local checkout path".into(),
+            ));
+        }
+        if self.local_path.is_some_and(|p| {
+            !p.to_str()
+                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+        }) {
+            return Err(A2ReviewError::Config(
+                "local_path must be non-empty, valid UTF-8 and contain no NUL".into(),
+            ));
+        }
+        if let Some(path) = self.local_path {
+            let home_relative = path
+                .strip_prefix("~")
+                .is_ok_and(|relative| !relative.as_os_str().is_empty())
+                && expand_tilde(path).is_absolute();
+            if !path.is_absolute() && !home_relative {
+                return Err(A2ReviewError::Config(
+                    "local_path must be absolute or start with ~/ (for example ~/projects/repo)"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn mode_name(&self) -> &'static str {
+        match self.context_mode {
+            ContextMode::DiffOnly => "diff-only",
+            ContextMode::WorktreeReadonly => "worktree-readonly",
+        }
+    }
+}
+
+fn file_error(path: &Path, action: &str, error: impl std::fmt::Display) -> A2ReviewError {
+    A2ReviewError::Config(format!("failed to {action} {}: {error}", path.display()))
+}
+
+struct ConfigEdit {
+    path: PathBuf,
+    original: Option<String>,
+    doc: DocumentMut,
+}
+
+impl ConfigEdit {
+    fn open(path: &Path, create: bool) -> Result<Self> {
+        // Edit the existing target of an intentionally symlinked config, not the link itself.
+        let (path, original) = match path.canonicalize() {
+            Ok(path) => {
+                let raw = fs::read_to_string(&path).map_err(|e| file_error(&path, "read", e))?;
+                (path, Some(raw))
+            }
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
+            Err(e) => return Err(file_error(path, "open", e)),
+        };
+        let raw = original.as_deref().unwrap_or(DEFAULT_CONFIG);
+        Config::parse(&path, raw)?;
+        let doc = raw.parse().map_err(|e| file_error(&path, "parse", e))?;
+        Ok(Self {
+            path,
+            original,
+            doc,
+        })
+    }
+
+    fn repos(&mut self) -> Result<RepoTables<'_>> {
+        let table = self.doc.as_table_mut();
+        if !table.contains_key("repos") {
+            table.insert("repos", Item::ArrayOfTables(ArrayOfTables::new()));
+        }
+        match table.get_mut("repos") {
+            Some(Item::ArrayOfTables(tables)) => Ok(RepoTables::Tables(tables)),
+            Some(Item::Value(Value::Array(tables))) => Ok(RepoTables::Inline(tables)),
+            _ => Err(A2ReviewError::Config(
+                "repos must be an array of repository tables".into(),
+            )),
+        }
+    }
+
+    fn persist(self) -> Result<()> {
+        let path = &self.path;
+        let mut raw = self.doc.to_string();
+        if let Some(original) = &self.original {
+            // toml_edit emits LF separators. Match a consistently CRLF source, and
+            // do not introduce a final newline if the source had none.
+            if original.contains("\r\n")
+                && original
+                    .as_bytes()
+                    .windows(2)
+                    .all(|pair| pair[1] != b'\n' || pair[0] == b'\r')
+                && !original.starts_with('\n')
+            {
+                raw = raw.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+            if !original.ends_with('\n') && raw.ends_with('\n') {
+                raw.pop();
+                if raw.ends_with('\r') {
+                    raw.pop();
+                }
+            }
+        }
+        Config::parse(path, &raw)?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(dir).map_err(|e| file_error(dir, "create", e))?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)
+            .map_err(|e| file_error(path, "prepare update to", e))?;
+        temp.write_all(raw.as_bytes())
+            .map_err(|e| file_error(path, "write", e))?;
+        if self.original.is_some() {
+            let perms = fs::metadata(path)
+                .map_err(|e| file_error(path, "stat", e))?
+                .permissions();
+            temp.as_file()
+                .set_permissions(perms)
+                .map_err(|e| file_error(path, "preserve permissions for", e))?;
+        }
+        temp.as_file()
+            .sync_all()
+            .map_err(|e| file_error(path, "sync update to", e))?;
+        let committed = if let Some(original) = &self.original {
+            let current = fs::read_to_string(path).map_err(|e| file_error(path, "reread", e))?;
+            if &current != original {
+                return Err(A2ReviewError::Config(format!(
+                    "{} changed while editing; retry with the latest configuration",
+                    path.display()
+                )));
+            }
+            temp.persist(path)
+        } else {
+            temp.persist_noclobber(path)
+        };
+        committed.map_err(|e| file_error(path, "save", e.error))?;
+        Ok(())
+    }
+}
+
+/// Support the recommended [[repos]] shape and valid inline TOML arrays without converting
+/// either representation (including an explicitly empty, commented array).
+enum RepoTables<'a> {
+    Tables(&'a mut ArrayOfTables),
+    Inline(&'a mut Array),
+}
+
+impl RepoTables<'_> {
+    fn matches(&self, index: usize, slug: &str) -> bool {
+        let current = match self {
+            Self::Tables(tables) => tables
+                .get(index)
+                .and_then(|table| table.get("repo"))
+                .and_then(Item::as_str),
+            Self::Inline(tables) => tables
+                .get(index)
+                .and_then(Value::as_inline_table)
+                .and_then(|table| table.get("repo"))
+                .and_then(Value::as_str),
+        };
+        current.is_some_and(|repo| repo.eq_ignore_ascii_case(slug))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Tables(tables) => tables.len(),
+            Self::Inline(tables) => tables.len(),
+        }
+    }
+
+    fn find_unique(&self, slug: &str) -> Result<usize> {
+        let mut indices = (0..self.len()).filter(|&i| self.matches(i, slug));
+        match (indices.next(), indices.next()) {
+            (Some(index), None) => Ok(index),
+            (None, _) => Err(A2ReviewError::Config(format!(
+                "repository {slug} not found"
+            ))),
+            _ => Err(A2ReviewError::Config(format!(
+                "repository {slug} is configured more than once; resolve duplicates in config.toml"
+            ))),
+        }
+    }
+
+    fn push(&mut self, table: Table) {
+        match self {
+            Self::Tables(tables) => tables.push(table),
+            Self::Inline(tables) => tables.push(table.into_inline_table()),
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        match self {
+            Self::Tables(tables) => tables.remove(index),
+            Self::Inline(tables) => {
+                tables.remove(index);
+            }
+        }
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut dyn TableLike> {
+        match self {
+            Self::Tables(tables) => tables
+                .get_mut(index)
+                .map(|table| table as &mut dyn TableLike),
+            Self::Inline(tables) => tables
+                .get_mut(index)
+                .and_then(Value::as_inline_table_mut)
+                .map(|table| table as &mut dyn TableLike),
+        }
+    }
+}
+
+fn set_value(table: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(current) = table.get_mut(key).and_then(Item::as_value_mut) {
+        *value.decor_mut() = current.decor().clone();
+        *current = value;
+    } else {
+        table.insert(key, Item::Value(value));
+    }
+}
+
+/// Adds unique repositories in a single write. An empty selection does not create a config.
+pub fn add_repos(path: &Path, repos: &[NewRepo<'_>]) -> Result<usize> {
+    if repos.is_empty() {
+        return Ok(0);
+    }
+    for repo in repos {
+        repo.validate()?;
+    }
+    let mut edit = ConfigEdit::open(path, true)?;
+    let mut tables = edit.repos()?;
+    let mut added = 0;
+    for repo in repos {
+        if (0..tables.len()).any(|index| tables.matches(index, repo.repo)) {
+            continue;
+        }
+        let mut table = Table::new();
+        table.insert("repo", toml_edit::value(repo.repo));
+        table.insert("enabled", toml_edit::value(true));
+        table.insert("context_mode", toml_edit::value(repo.mode_name()));
+        if let Some(local_path) = repo.local_path {
+            table.insert(
+                "local_path",
+                toml_edit::value(local_path.to_string_lossy().as_ref()),
+            );
+        }
+        tables.push(table);
+        added += 1;
+    }
+    if added != 0 {
+        edit.persist()?;
+    }
+    Ok(added)
+}
+
+pub fn remove_repo(path: &Path, slug: &str) -> Result<bool> {
+    validate_slug(slug)?;
+    let mut edit = ConfigEdit::open(path, false)?;
+    let mut tables = edit.repos()?;
+    let index = tables.find_unique(slug)?;
+    tables.remove(index);
+    edit.persist()?;
+    Ok(true)
+}
+
+fn update_repo(
+    path: &Path,
+    slug: &str,
+    update: impl FnOnce(&mut dyn TableLike) -> bool,
+) -> Result<bool> {
+    validate_slug(slug)?;
+    let mut edit = ConfigEdit::open(path, false)?;
+    let mut tables = edit.repos()?;
+    let index = tables.find_unique(slug)?;
+    let table = tables
+        .get_mut(index)
+        .ok_or_else(|| A2ReviewError::Config("repository must be a table".into()))?;
+    if !update(table) {
+        return Ok(false);
+    }
+    edit.persist()?;
+    Ok(true)
+}
+
+pub fn set_repo_enabled(path: &Path, slug: &str, enabled: bool) -> Result<bool> {
+    update_repo(path, slug, |table| {
+        if table.get("enabled").and_then(Item::as_bool).unwrap_or(true) == enabled {
+            return false;
+        }
+        set_value(table, "enabled", Value::from(enabled));
+        true
+    })
+}
+
+/// Switches context mode, keeping a configured local path unless a replacement is given.
+pub fn set_repo_context(path: &Path, settings: NewRepo<'_>) -> Result<bool> {
+    settings.validate()?;
+    update_repo(path, settings.repo, |table| {
+        let new_mode = settings.mode_name();
+        let old_mode = table
+            .get("context_mode")
+            .and_then(Item::as_str)
+            .unwrap_or("diff-only");
+        let changed_mode = new_mode != old_mode;
+        if changed_mode {
+            set_value(table, "context_mode", Value::from(new_mode));
+        }
+        let mut changed_path = false;
+        if let Some(local_path) = settings.local_path {
+            let same_path =
+                table
+                    .get("local_path")
+                    .and_then(Item::as_str)
+                    .is_some_and(|old_path| {
+                        expand_tilde(Path::new(old_path)) == expand_tilde(local_path)
+                    });
+            if !same_path {
+                set_value(
+                    table,
+                    "local_path",
+                    Value::from(local_path.to_string_lossy().as_ref()),
+                );
+                changed_path = true;
+            }
+        }
+        changed_mode || changed_path
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +592,7 @@ mod tests {
     #[test]
     fn default_config_toml_parses_cleanly() {
         let raw = default_config_toml(Some("owner/demo"), None);
+        assert!(raw.contains("{{prompt_file}}"));
         let cfg: Config = toml::from_str(&raw).expect("default config must parse");
         assert_eq!(cfg.policy_version, "v1");
         assert!(!cfg.review_unknown);
@@ -224,5 +601,331 @@ mod tests {
         assert_eq!(cfg.repos[0].context_mode, ContextMode::DiffOnly);
         assert!(!cfg.repos[0].allow_fork_prs);
         assert!(cfg.reviewers.len() >= 4);
+    }
+
+    fn diff_only(repo: &str) -> NewRepo<'_> {
+        NewRepo {
+            repo,
+            context_mode: ContextMode::DiffOnly,
+            local_path: None,
+        }
+    }
+
+    #[test]
+    fn starter_escapes_toml_values() {
+        let local = r#"~/checkouts/quote"slash\"#;
+        let cfg: Config =
+            toml::from_str(&default_config_toml(Some("owner/demo"), Some(local))).unwrap();
+        assert_eq!(cfg.repos[0].local_path.as_deref(), Some(Path::new(local)));
+    }
+
+    #[test]
+    fn onboarding_adds_only_selected_repositories_and_does_not_overwrite_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        assert!(Config::load_optional(&path).unwrap().is_none());
+        assert_eq!(add_repos(&path, &[]).unwrap(), 0);
+        assert!(
+            add_repos(
+                &path,
+                &[diff_only("valid/repo"), diff_only("https://untrusted")]
+            )
+            .is_err()
+        );
+        assert!(!path.exists());
+        assert_eq!(
+            add_repos(
+                &path,
+                &[
+                    diff_only("Owner/One"),
+                    diff_only("Org/Two"),
+                    diff_only("OWNER/one")
+                ],
+            )
+            .unwrap(),
+            2
+        );
+        let original = fs::read_to_string(&path).unwrap();
+        assert!(original.contains("# A2Review configuration"));
+        assert_eq!(add_repos(&path, &[diff_only("org/two")]).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let cfg = Config::load(&path).unwrap();
+        let slugs: Vec<_> = cfg.repos.iter().map(|repo| repo.repo.as_str()).collect();
+        assert_eq!(slugs, ["Owner/One", "Org/Two"]);
+        assert!(cfg.repos.iter().all(|repo| {
+            repo.enabled && !repo.allow_fork_prs && repo.context_mode == ContextMode::DiffOnly
+        }));
+        assert!(cfg.reviewers.len() >= 4);
+    }
+
+    #[test]
+    fn mutations_preserve_existing_comments_layout_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"# policy note
+poll_interval_secs   = 91
+custom_setting = 'do not touch' # unknown field
+
+# Repo A note
+[[repos]]  # A
+repo  = 'Org/One' # repo
+enabled  = true  # toggle note
+context_mode = 'diff-only' # mode note
+local_path = '/tmp/old' # path note
+
+# Repo B note
+[[repos]]  # B
+repo = 'Org/Two'
+
+# eof note
+"#;
+        fs::write(&path, original).unwrap();
+        assert!(set_repo_enabled(&path, "org/one", false).unwrap());
+        let disabled = original.replace("enabled  = true ", "enabled  = false ");
+        assert_eq!(fs::read_to_string(&path).unwrap(), disabled);
+        assert!(!set_repo_enabled(&path, "ORG/ONE", false).unwrap());
+        assert!(!set_repo_enabled(&path, "ORG/TWO", true).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), disabled);
+        let checkout = Path::new(r#"/tmp/checkout "two""#);
+        let settings = NewRepo {
+            repo: "org/one",
+            context_mode: ContextMode::WorktreeReadonly,
+            local_path: Some(checkout),
+        };
+        assert!(set_repo_context(&path, settings).unwrap());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("context_mode = \"worktree-readonly\" # mode note"));
+        let rendered_path = Value::from(checkout.to_str().unwrap());
+        assert!(raw.contains(&format!("local_path = {rendered_path} # path note")));
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.repos[0].context_mode, ContextMode::WorktreeReadonly);
+        assert_eq!(cfg.repos[0].local_path.as_deref(), Some(checkout));
+        assert!(set_repo_context(&path, diff_only("Org/One")).unwrap());
+        assert_eq!(
+            Config::load(&path).unwrap().repos[0].local_path.as_deref(),
+            Some(checkout)
+        );
+        assert!(remove_repo(&path, "ORG/ONE").unwrap());
+        let raw = fs::read_to_string(&path).unwrap();
+        let expected = original.lines().take(4).collect::<Vec<_>>().join("\n");
+        assert!(raw.starts_with(&expected));
+        assert!(raw.contains("# Repo B note\n[[repos]]  # B\nrepo = 'Org/Two'"));
+        assert!(raw.ends_with("# eof note\n"));
+        assert!(remove_repo(&path, "Org/Two").unwrap());
+        assert!(Config::load(&path).unwrap().repos.is_empty());
+    }
+
+    #[test]
+    fn edits_valid_inline_arrays_and_preserves_outer_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "repos = [] # inline note\n").unwrap();
+        assert_eq!(add_repos(&path, &[diff_only("owner/name")]).unwrap(), 1);
+        assert!(set_repo_enabled(&path, "owner/name", false).unwrap());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with("repos = [{"));
+        assert!(raw.ends_with("] # inline note\n"));
+        assert!(!Config::load(&path).unwrap().repos[0].enabled);
+        assert!(remove_repo(&path, "owner/name").unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "repos = [] # inline note\n"
+        );
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_existing_config_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for broken in ["repos = [", "poll_interval_secs = 'not a number'"] {
+            fs::write(&path, broken).unwrap();
+            assert!(Config::load_optional(&path).is_err());
+            assert!(add_repos(&path, &[diff_only("owner/name")]).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        }
+        let duplicate = "[[repos]]\nrepo = 'Owner/Name'\n[[repos]]\nrepo = 'owner/name'\n";
+        fs::write(&path, duplicate).unwrap();
+        assert!(set_repo_enabled(&path, "owner/name", false).is_err());
+        assert!(remove_repo(&path, "owner/missing").is_err());
+        assert!(
+            set_repo_context(
+                &path,
+                NewRepo {
+                    repo: "owner/name",
+                    context_mode: ContextMode::WorktreeReadonly,
+                    local_path: None
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), duplicate);
+    }
+
+    #[test]
+    fn save_refuses_config_created_or_changed_by_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let edit = ConfigEdit::open(&path, true).unwrap();
+        let recent = "# externally edited\n";
+        fs::write(&path, recent).unwrap();
+        assert!(edit.persist().is_err());
+        let edit = ConfigEdit::open(&path, false).unwrap();
+        let newer = "# more recent\n";
+        fs::write(&path, newer).unwrap();
+        assert!(edit.persist().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn edit_preserves_crlf_and_absent_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# start\r\n[[repos]]\r\nrepo = 'o/r'\r\nenabled = true # keep";
+        fs::write(&path, original).unwrap();
+        assert!(set_repo_enabled(&path, "o/r", false).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("true", "false")
+        );
+    }
+
+    #[test]
+    fn keeping_expanded_checkout_does_not_rewrite_tilde() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[[repos]]\nrepo = 'owner/name'\nlocal_path = '~/checkout' # keep\n";
+        fs::write(&path, original).unwrap();
+        let config = Config::load(&path).unwrap();
+        let settings = NewRepo {
+            repo: "owner/name",
+            context_mode: ContextMode::WorktreeReadonly,
+            local_path: config.repos[0].local_path.as_deref(),
+        };
+        assert!(set_repo_context(&path, settings).unwrap());
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("local_path = '~/checkout' # keep")
+        );
+    }
+
+    #[test]
+    fn new_checkout_paths_must_not_depend_on_the_current_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for invalid in ["repo", "./repo", "../repo", "~", "~/", "~another/repo"] {
+            let error = add_repos(
+                &path,
+                &[NewRepo {
+                    repo: "owner/name",
+                    context_mode: ContextMode::WorktreeReadonly,
+                    local_path: Some(Path::new(invalid)),
+                }],
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must be absolute or start with ~/")
+            );
+            assert!(!path.exists());
+        }
+        let checkout = dir.path().join("checkouts/repo");
+        assert_eq!(
+            add_repos(
+                &path,
+                &[NewRepo {
+                    repo: "owner/name",
+                    context_mode: ContextMode::WorktreeReadonly,
+                    local_path: Some(&checkout),
+                }],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            Config::load(&path).unwrap().repos[0].local_path.as_deref(),
+            Some(checkout.as_path())
+        );
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            set_repo_context(
+                &path,
+                NewRepo {
+                    repo: "owner/name",
+                    context_mode: ContextMode::WorktreeReadonly,
+                    local_path: Some(Path::new("../other")),
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        if home_dir().is_absolute() {
+            assert!(
+                set_repo_context(
+                    &path,
+                    NewRepo {
+                        repo: "owner/name",
+                        context_mode: ContextMode::WorktreeReadonly,
+                        local_path: Some(Path::new("~/checkouts/repo")),
+                    },
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                Config::load(&path).unwrap().repos[0].local_path,
+                Some(home_dir().join("checkouts/repo"))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_relative_checkout_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let existing = "[[repos]]\nrepo = 'owner/name'\ncontext_mode = 'worktree-readonly'\nlocal_path = 'relative/repo'\n";
+        fs::write(&path, existing).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().repos[0].local_path,
+            Some(PathBuf::from("relative/repo"))
+        );
+        assert!(set_repo_enabled(&path, "owner/name", false).unwrap());
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("local_path = 'relative/repo'")
+        );
+    }
+
+    #[test]
+    fn slug_requires_a_single_owner_and_safe_repository_segment() {
+        for slug in [
+            "Dobby-42/repo.name-v2_foo",
+            "mona-cat_octo/repo",
+            "octo_admin/repo",
+            "o/.github",
+            "o/_",
+        ] {
+            assert!(is_repo_slug(slug), "{slug}");
+        }
+        for slug in [
+            "",
+            "/r",
+            "o/",
+            "-o/r",
+            "o-/r",
+            "_o/r",
+            "o_/r",
+            "o\n_n/r",
+            "o/r/s",
+            "o/.",
+            "o/..",
+            "o/r?param",
+            "o/r\n",
+            "o/r:r",
+            "o/привет",
+        ] {
+            assert!(!is_repo_slug(slug), "{slug:?}");
+        }
     }
 }
