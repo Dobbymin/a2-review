@@ -179,7 +179,25 @@ fn build_adapter_command(
     }
 }
 
+pub fn check_adapter_isolation(profile: &ReviewerProfile) -> std::result::Result<(), &'static str> {
+    match profile.adapter {
+        AdapterKind::Agy => Err("AGY cannot verify tool-blocked read-only isolation"),
+        AdapterKind::Gemini | AdapterKind::Claude | AdapterKind::Codex | AdapterKind::Custom => {
+            Ok(())
+        }
+    }
+}
+
 pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
+    if let Err(reason) = check_adapter_isolation(profile) {
+        return AdapterOutput {
+            ok: false,
+            status: ReviewStatus::Skipped,
+            text: String::new(),
+            error: reason.into(),
+            diagnostic: Some("category=isolation_unverified".into()),
+        };
+    }
     let prompt_file = match tempfile::NamedTempFile::new().and_then(|mut file| {
         file.write_all(prompt.as_bytes())?;
         Ok(file)
@@ -515,6 +533,39 @@ printf '%70000s' ' '"#,
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn agy_refuses_execution_without_verified_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("ran");
+        let bin = dir.path().join("mock-agy");
+        let script = format!("#!/bin/sh\ntouch '{}'\necho ok\n", sentinel.display());
+        fs::write(&bin, script).unwrap();
+        let mut perms = fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin, perms).unwrap();
+
+        let profile = ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: Some(bin.display().to_string()),
+            args_template: vec![],
+            timeout_secs: 10,
+            enabled: true,
+        };
+        let out = run_reviewer(&profile, "Review this PR", dir.path());
+        assert!(!out.ok);
+        assert_eq!(out.status, ReviewStatus::Skipped);
+        assert_eq!(
+            out.diagnostic.as_deref(),
+            Some("category=isolation_unverified")
+        );
+        assert!(!sentinel.exists(), "AGY subprocess must never be spawned");
+    }
+
     #[test]
     fn agy_places_model_before_attached_print_prompt() {
         let profile = ReviewerProfile {

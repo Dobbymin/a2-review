@@ -1,4 +1,4 @@
-use crate::adapters::{run_bounded, run_reviewer};
+use crate::adapters::{check_adapter_isolation, run_bounded, run_reviewer};
 use crate::config::{Config, ReviewerProfile};
 use crate::daemon::daemon_status;
 use crate::github::{AuthStatus, GhClient};
@@ -91,6 +91,14 @@ fn check_reviewer_with_timeout(
             };
         }
     };
+
+    if let Err(reason) = check_adapter_isolation(profile) {
+        return DoctorCheck {
+            name: format!("reviewer:{}", profile.id),
+            status: CheckSeverity::Warn,
+            detail: format!("{version_detail}; {reason} (skipped during review)"),
+        };
+    }
 
     if !smoke {
         return DoctorCheck {

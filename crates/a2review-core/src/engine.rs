@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::adapters::{build_review_prompt, run_reviewer};
+use crate::adapters::{build_review_prompt, check_adapter_isolation, run_reviewer};
 use crate::config::{Config, RepoConfig, ReviewerProfile};
 use crate::detect::{
     ReviewerSelectionError, detect_impl_families_with_aliases, format_review_comment,
@@ -672,7 +672,18 @@ fn decide_with_runner(
             ));
         }
     };
-    let reviewer = candidates[0];
+    let reviewer = candidates
+        .iter()
+        .copied()
+        .find(|r| check_adapter_isolation(r).is_ok());
+    let Some(reviewer) = reviewer else {
+        return Ok(record_skip(
+            &d,
+            store,
+            "isolation_unverified",
+            "No eligible reviewer has verified read-only isolation",
+        ));
+    };
     d.reviewer = Some(reviewer);
     if let Some(cap) = repo_cfg.max_reviews_per_day
         && store.today_invocations(repo).max(store.today_count(repo)) >= cap
@@ -784,8 +795,34 @@ fn decide_with_runner(
 
     let mut chosen: Option<(&ReviewerProfile, crate::model::ReviewVerdict)> = None;
     let mut last_failure: Option<(ReviewStatus, String, Option<String>)> = None;
+    let mut invoked_any = false;
     for (idx, candidate) in candidates.iter().enumerate() {
         d.reviewer = Some(candidate);
+        if let Err(reason) = check_adapter_isolation(candidate) {
+            if let Some(next) = candidates.get(idx + 1) {
+                let fb_msg = format!(
+                    "Skipping {} ({reason}); falling back to {}",
+                    candidate.id, next.id
+                );
+                on_log(&format!("  {fb_msg}"));
+                emit_event(
+                    &cfg.state_dir,
+                    false,
+                    pr_event(
+                        EventKind::ReviewerFallback,
+                        repo,
+                        pr.number,
+                        &d.head,
+                        Some(&next.id),
+                        Some("isolation_unverified"),
+                        &fb_msg,
+                        None,
+                    ),
+                );
+            }
+            continue;
+        }
+        invoked_any = true;
         if let Some(cap) = repo_cfg.max_reviews_per_day
             && store.today_invocations(repo).max(store.today_count(repo)) >= cap
         {
@@ -935,6 +972,14 @@ fn decide_with_runner(
     }
 
     let Some((reviewer, structured)) = chosen else {
+        if !invoked_any {
+            return Ok(record_skip(
+                &d,
+                store,
+                "isolation_unverified",
+                "No eligible reviewer has verified read-only isolation",
+            ));
+        }
         let (status, err_msg, _diag) = last_failure.unwrap_or((
             ReviewStatus::Failed,
             "No eligible reviewer succeeded".into(),
@@ -1358,7 +1403,7 @@ mod tests {
                 },
                 ReviewerProfile {
                     id: "agy-gemini".into(),
-                    adapter: AdapterKind::Agy,
+                    adapter: AdapterKind::Gemini,
                     family: ModelFamily::Gemini,
                     model: "gemini-4-neon-medium".into(),
                     bin: None,
@@ -1690,5 +1735,161 @@ exit 1
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(store.today_invocations("owner/demo"), 1);
         assert_eq!(store.today_count("owner/demo"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_unisolated_agy_and_falls_back_without_invoking_or_charging_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("mock-gh");
+        let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-old' '+new'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  exit 0
+fi
+exit 1
+"#;
+        fs::write(&gh_path, script).unwrap();
+        let mut perms = fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gh_path, perms).unwrap();
+
+        let (mut cfg, mut repo_cfg) = test_config(dir.path().to_path_buf());
+        repo_cfg.max_reviews_per_day = Some(1);
+        cfg.reviewers = vec![
+            ReviewerProfile {
+                id: "agy-gemini".into(),
+                adapter: AdapterKind::Agy,
+                family: ModelFamily::Gemini,
+                model: "gemini-4-neon-medium".into(),
+                bin: None,
+                args_template: vec![],
+                timeout_secs: 30,
+                enabled: true,
+            },
+            ReviewerProfile {
+                id: "codex-cli".into(),
+                adapter: AdapterKind::Codex,
+                family: ModelFamily::Gpt,
+                model: "gpt-6.2-sol".into(),
+                bin: None,
+                args_template: vec![],
+                timeout_secs: 30,
+                enabled: true,
+            },
+        ];
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new(gh_path.to_str().unwrap());
+        let pr = base_pr();
+
+        fn runner(
+            profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            assert_ne!(profile.id, "agy-gemini", "AGY must never be invoked");
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            crate::adapters::AdapterOutput {
+                ok: true,
+                status: ReviewStatus::Passed,
+                text: r#"{"verdict":"PASS","findings":[],"checked_risks":["Checked fallback."]}"#
+                    .into(),
+                error: String::new(),
+                diagnostic: None,
+            }
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            runner,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::Passed);
+        assert_eq!(report.reviewer_id.as_deref(), Some("codex-cli"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(store.today_invocations("owner/demo"), 1);
+
+        let events = crate::events::read_events(
+            dir.path(),
+            &crate::events::EventFilter {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| {
+            e.kind == EventKind::ReviewerFallback
+                && e.reason_code.as_deref() == Some("isolation_unverified")
+        }));
+        assert!(events.iter().any(|e| e.kind == EventKind::ReviewPosted));
+    }
+
+    #[test]
+    fn skips_pr_when_only_unisolated_agy_is_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cfg, repo_cfg) = test_config(dir.path().to_path_buf());
+        cfg.reviewers = vec![ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: None,
+            args_template: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        }];
+        let mut store = StateStore::load(dir.path()).unwrap();
+        let gh = GhClient::new("gh");
+        let pr = base_pr();
+
+        fn never_called(
+            _profile: &ReviewerProfile,
+            _prompt: &str,
+            _work_dir: &Path,
+        ) -> crate::adapters::AdapterOutput {
+            panic!("runner must not be called when isolation is unverified");
+        }
+
+        let report = decide_with_runner(
+            &cfg,
+            &repo_cfg,
+            &pr,
+            &gh,
+            &mut store,
+            ReviewOptions {
+                dry_run: false,
+                force: false,
+                verbose: false,
+            },
+            &mut |_| {},
+            never_called,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ReviewStatus::Skipped);
+        assert_eq!(store.today_invocations("owner/demo"), 0);
     }
 }
