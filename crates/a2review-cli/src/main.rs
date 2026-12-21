@@ -1,13 +1,14 @@
-use a2review_core::config::{Config, default_config_path, default_config_toml};
+use a2review_core::config::{Config, default_config_path, default_config_toml, home_dir};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
-use a2review_core::engine::{poll_once, verify_pr};
+use a2review_core::engine::{poll_once_with_log, verify_pr};
 use a2review_core::github::GhClient;
-use a2review_core::model::ReviewActionReport;
 use a2review_core::store::StateStore;
+use chrono::Local;
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
@@ -22,8 +23,9 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
+    /// Run without a subcommand to open the interactive mode selector
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -90,25 +92,10 @@ enum DaemonAction {
     Status,
 }
 
-fn print_reports(reports: &[ReviewActionReport], as_json: bool) {
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(reports).unwrap_or_else(|_| "[]".into())
-        );
-        return;
-    }
-    if reports.is_empty() {
-        println!("No matching open PRs (or another instance holds the lock).");
-        return;
-    }
-    for r in reports {
-        let sha_short = &r.head_sha[..7.min(r.head_sha.len())];
-        println!(
-            "[{:?}] {}#{}@{} — {}",
-            r.status, r.repo, r.pr_number, sha_short, r.message
-        );
-    }
+fn log_line(msg: &str) {
+    let ts = Local::now().format("%H:%M:%S");
+    println!("[{ts}] {msg}");
+    let _ = io::stdout().flush();
 }
 
 fn resolve_repo(cfg: &Config, repo_arg: Option<&str>) -> std::result::Result<String, String> {
@@ -122,11 +109,164 @@ fn resolve_repo(cfg: &Config, repo_arg: Option<&str>) -> std::result::Result<Str
     Err("multiple or zero repos configured; pass --repo <owner/name>".into())
 }
 
+fn run_watch_loop(
+    cfg: &Config,
+    once: bool,
+    poll_secs: u64,
+    repo: Option<&str>,
+    dry_run: bool,
+    as_json: bool,
+) -> std::result::Result<ExitCode, String> {
+    if once {
+        let mut logger = |msg: &str| {
+            if !as_json {
+                log_line(msg);
+            }
+        };
+        let reports =
+            poll_once_with_log(cfg, repo, None, dry_run, &mut logger).map_err(|e| e.to_string())?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    log_line(&format!(
+        "Foreground watch started (interval={}s, dry_run={}) — Ctrl+C to stop",
+        poll_secs, dry_run
+    ));
+    loop {
+        let mut logger = |msg: &str| {
+            if !as_json {
+                log_line(msg);
+            }
+        };
+        match poll_once_with_log(cfg, repo, None, dry_run, &mut logger) {
+            Ok(reports) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&reports).unwrap_or_else(|_| "[]".into())
+                    );
+                } else {
+                    log_line(&format!("next check in {}s...", poll_secs));
+                }
+            }
+            Err(e) => log_line(&format!("poll error: {e}")),
+        }
+        thread::sleep(Duration::from_secs(poll_secs));
+    }
+}
+
+fn run_interactive(cfg_path: &Path) -> std::result::Result<ExitCode, String> {
+    if !cfg_path.exists() {
+        println!(
+            "A2Review — 설정 파일이 아직 없습니다: {}",
+            cfg_path.display()
+        );
+        println!("먼저 `a2review init --repo owner/repo`를 실행하세요.");
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let cfg = Config::load(cfg_path).map_err(|e| e.to_string())?;
+    let enabled_repos: Vec<&str> = cfg
+        .repos
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.repo.as_str())
+        .collect();
+    let enabled_reviewers: Vec<String> = cfg
+        .reviewers
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| format!("{}({})", r.id, r.family))
+        .collect();
+    let d_status = daemon_status()
+        .unwrap_or_else(|_| "unknown".into())
+        .lines()
+        .next()
+        .unwrap_or("unknown")
+        .to_string();
+
+    println!("=== A2Review (Auto to Review & AI to Review) ===");
+    println!("Repos    : {}", enabled_repos.join(", "));
+    println!("Reviewers: {}", enabled_reviewers.join(", "));
+    println!("Daemon   : {d_status}");
+    println!();
+    println!("실행 모드를 선택하세요:");
+    println!("  1) Foreground Watch  — 터미널 실행 중 실시간 감시 + 진행 로그");
+    println!("  2) Background Daemon — OS 데몬 등록/실행 + 로그 스트림 보기");
+    println!("  3) One-shot Review   — 열린 PR 1회 점검·리뷰");
+    println!("  4) Dry-run Check     — 실행 없이 매칭 결과만 미리보기");
+    println!("  5) Daemon Stop       — 백그라운드 데몬 중지·해제");
+    println!("  q) 종료");
+    print!("선택 [1]: ");
+    let _ = io::stdout().flush();
+
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| e.to_string())?;
+    let choice = input.trim();
+
+    match choice {
+        "" | "1" => run_watch_loop(
+            &cfg,
+            false,
+            cfg.poll_interval_secs.max(5),
+            None,
+            false,
+            false,
+        ),
+        "2" => {
+            let bin = std::env::current_exe().map_err(|e| e.to_string())?;
+            let msg = install_daemon(&bin, cfg_path, cfg.poll_interval_secs.max(15))
+                .map_err(|e| e.to_string())?;
+            log_line(&msg);
+            if cfg!(target_os = "macos") {
+                let log_path = home_dir().join("Library").join("Logs").join("a2review.log");
+                log_line(&format!(
+                    "Streaming {} (Ctrl+C to detach; daemon keeps running)...",
+                    log_path.display()
+                ));
+                let _ = Command::new("tail")
+                    .args(["-n", "20", "-f"])
+                    .arg(&log_path)
+                    .status();
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "3" => run_watch_loop(
+            &cfg,
+            true,
+            cfg.poll_interval_secs.max(5),
+            None,
+            false,
+            false,
+        ),
+        "4" => run_watch_loop(&cfg, true, cfg.poll_interval_secs.max(5), None, true, false),
+        "5" => {
+            let msg = uninstall_daemon().map_err(|e| e.to_string())?;
+            log_line(&msg);
+            Ok(ExitCode::SUCCESS)
+        }
+        "q" | "Q" => Ok(ExitCode::SUCCESS),
+        other => Err(format!("알 수 없는 선택: {other}")),
+    }
+}
+
 fn run() -> std::result::Result<ExitCode, String> {
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(default_config_path);
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return run_interactive(&cfg_path);
+    };
+
+    match command {
         Commands::Init {
             repo,
             local_path,
@@ -157,9 +297,20 @@ fn run() -> std::result::Result<ExitCode, String> {
         } => {
             let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
             let target_repo = resolve_repo(&cfg, repo.as_deref())?;
-            let reports = poll_once(&cfg, Some(&target_repo), Some(pr), dry_run)
-                .map_err(|e| e.to_string())?;
-            print_reports(&reports, json);
+            let mut logger = |msg: &str| {
+                if !json {
+                    log_line(msg);
+                }
+            };
+            let reports =
+                poll_once_with_log(&cfg, Some(&target_repo), Some(pr), dry_run, &mut logger)
+                    .map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Watch {
@@ -171,23 +322,7 @@ fn run() -> std::result::Result<ExitCode, String> {
         } => {
             let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
             let poll_secs = interval.unwrap_or(cfg.poll_interval_secs).max(5);
-            if once {
-                let reports =
-                    poll_once(&cfg, repo.as_deref(), None, dry_run).map_err(|e| e.to_string())?;
-                print_reports(&reports, json);
-                return Ok(ExitCode::SUCCESS);
-            }
-            eprintln!(
-                "A2Review watching foreground (interval={}s, dry_run={}). Press Ctrl+C to stop.",
-                poll_secs, dry_run
-            );
-            loop {
-                match poll_once(&cfg, repo.as_deref(), None, dry_run) {
-                    Ok(reports) => print_reports(&reports, json),
-                    Err(e) => eprintln!("poll error: {e}"),
-                }
-                thread::sleep(Duration::from_secs(poll_secs));
-            }
+            run_watch_loop(&cfg, once, poll_secs, repo.as_deref(), dry_run, json)
         }
         Commands::Daemon { action } => match action {
             DaemonAction::Install { interval } => {

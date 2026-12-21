@@ -31,10 +31,13 @@ cargo build --release
 ### Run modes
 
 ```bash
+# 0. Interactive mode selector (choose foreground watch / background daemon / one-shot / dry-run)
+a2review
+
 # 1. Dry-run a single PR
 a2review review 42 --dry-run
 
-# 2. Foreground watch (stops on Ctrl+C)
+# 2. Foreground watch with live timestamped progress logs (stops on Ctrl+C)
 a2review watch --interval 60
 
 # 3. Background daemon (macOS launchd / Linux systemd --user)
