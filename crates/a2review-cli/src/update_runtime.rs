@@ -1,0 +1,320 @@
+use std::fs::File;
+use std::path::Path;
+use std::process::ExitCode;
+
+#[cfg(unix)]
+use std::{
+    ffi::OsStr,
+    fs::{self, OpenOptions, TryLockError},
+    io,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct RunningBinary {
+    #[cfg(unix)]
+    installed: Option<(PathBuf, (u64, u64))>,
+}
+
+impl RunningBinary {
+    pub(crate) fn capture() -> Self {
+        Self {
+            #[cfg(unix)]
+            installed: std::env::current_exe().ok().and_then(|path| {
+                let path = path.canonicalize().ok()?;
+                let uid = unsafe { libc::geteuid() };
+                let parent = fs::metadata(path.parent()?).ok()?;
+                let binary = fs::metadata(&path).ok()?;
+                if path.file_name()? != OsStr::new("a2review")
+                    || parent.uid() != uid
+                    || parent.mode() & 0o022 != 0
+                    || binary.uid() != uid
+                {
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                let binary = fs::metadata("/proc/self/exe").ok()?;
+                Some((path, (binary.dev(), binary.ino())))
+            }),
+        }
+    }
+
+    fn replaced(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((path, original)) = &self.installed {
+            return installed_identity(path).is_ok_and(|current| current != *original);
+        }
+        false
+    }
+
+    pub(crate) fn ready_replacement(&self) -> bool {
+        #[cfg(unix)]
+        if self.replaced()
+            && let Some((path, _)) = &self.installed
+            && let Ok(lock) = review_lock(path)
+            && lock.try_lock_shared().is_ok()
+        {
+            return self.replaced();
+        }
+        false
+    }
+
+    /// The outer option distinguishes an update in progress from an install
+    /// that the self-updater is not allowed to manage.
+    pub(crate) fn admit_review(&self) -> Result<Option<Option<File>>, String> {
+        #[cfg(unix)]
+        if let Some((path, original)) = &self.installed {
+            let lock = review_lock(path).map_err(|e| e.to_string())?;
+            match lock.try_lock_shared() {
+                Ok(()) if installed_identity(path).ok().as_ref() == Some(original) => {
+                    return Ok(Some(Some(lock)));
+                }
+                Ok(()) | Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
+        Ok(Some(None))
+    }
+
+    pub(crate) fn relaunch(&self, resume: Option<&str>) -> Result<ExitCode, String> {
+        #[cfg(unix)]
+        if let Some((path, _)) = &self.installed {
+            let lock = review_lock(path).map_err(|e| e.to_string())?;
+            lock.lock_shared().map_err(|e| e.to_string())?;
+            if !self.replaced() {
+                return Err("Update was rolled back before the restart.".into());
+            }
+            let mut command = Command::new(path);
+            command.args(std::env::args_os().skip(1));
+            command.env_remove("A2REVIEW_RESUME_STREAM");
+            if let Some(resume) = resume {
+                command.env("A2REVIEW_RESUME_STREAM", resume);
+            }
+            return Err(format!("Could not restart A2Review: {}", command.exec()));
+        }
+        let _ = resume;
+        Err("Safe relaunch is unavailable.".into())
+    }
+}
+
+#[cfg(unix)]
+fn installed_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        return Err(io::Error::other(
+            "Installed executable changed type or owner",
+        ));
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(unix)]
+fn review_lock(path: &Path) -> io::Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing install directory"))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(parent.join(".a2review-running.lock"))?;
+    let meta = lock.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
+        return Err(io::Error::other("Unsafe A2Review lock file"));
+    }
+    Ok(lock)
+}
+
+#[cfg(unix)]
+fn wait_for_reviews(
+    path: &Path,
+    state_dir: Option<&Path>,
+    until: Instant,
+) -> Result<(File, Option<a2review_core::store::ProcessLock>), String> {
+    let lock = review_lock(path).map_err(|e| e.to_string())?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(100))
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err("A review is still running. No update was installed.".into());
+            }
+            Err(TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+    }
+    let state = if let Some(dir) = state_dir {
+        let state_path = dir.join("a2review.lock");
+        loop {
+            match a2review_core::store::ProcessLock::try_acquire(&state_path)
+                .map_err(|e| e.to_string())?
+            {
+                Some(guard) => break Some(guard),
+                None if Instant::now() < until => thread::sleep(Duration::from_millis(100)),
+                None => return Err("A review is still running. No update was installed.".into()),
+            }
+        }
+    } else {
+        None
+    };
+    Ok((lock, state))
+}
+
+pub(crate) fn probe(config: &Path) -> Result<(), String> {
+    let cfg = a2review_core::config::Config::load_optional(config).map_err(|e| e.to_string())?;
+    let Some(cfg) = cfg else {
+        return Ok(());
+    };
+    let file = match std::fs::File::open(cfg.state_dir.join("state.json")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let data: a2review_core::store::StateData =
+        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    if data.schema_version != a2review_core::model::SCHEMA_VERSION {
+        return Err("New version cannot read the existing review state schema".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_start(binary: &Path, config: &Path) -> Result<(), String> {
+    let mut child = Command::new(binary)
+        .arg("--config")
+        .arg(config)
+        .arg("update-probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "Configuration compatibility check failed ({status})"
+                ));
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match other {
+                    Err(e) => e.to_string(),
+                    _ => "Configuration compatibility check timed out".into(),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn run_update(config: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| e.to_string())?;
+    let cfg = a2review_core::config::Config::load_optional(config).map_err(|e| e.to_string())?;
+    let Some(mut next) = crate::update::prepare_update(&exe, env!("CARGO_PKG_VERSION"))
+        .map_err(|e| e.to_string())?
+    else {
+        println!(
+            "A2Review {} is already up to date.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    };
+    eprintln!(
+        "Verified A2Review {}. Waiting for active reviews to finish.",
+        next.version()
+    );
+    let _guard = wait_for_reviews(
+        next.target(),
+        cfg.as_ref().map(|cfg| cfg.state_dir.as_path()),
+        Instant::now() + Duration::from_secs(30),
+    )?;
+    next.activate().map_err(|e| e.to_string())?;
+    let version = next.version().to_owned();
+    // Check the installed path, not only the staged file. It has already been
+    // verified and run successfully in the private staging directory.
+    let check = crate::update::verify_installed(&exe, &version)
+        .map_err(|e| e.to_string())
+        .and_then(|()| check_start(&exe, config));
+    if let Err(error) = check {
+        next.rollback().map_err(|rollback| {
+            format!("Could not start A2Review {version}: {error}; rollback failed: {rollback}")
+        })?;
+        return Err(format!(
+            "Could not start A2Review {version}: {error}. Restored the previous version."
+        ));
+    }
+    next.finish().map_err(|e| e.to_string())?;
+    println!(
+        "Updated A2Review to {version}. Active watch sessions reload at a safe boundary; scheduled daemon runs use the new binary."
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run_update(_: &Path) -> Result<(), String> {
+    Err("Updates are supported on Apple Silicon macOS, Linux x86_64, and Linux ARM64.".into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaced_binary_cannot_start_a_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2review");
+        let replacement = dir.path().join("verified");
+        fs::write(&path, b"old").unwrap();
+        fs::write(&replacement, b"new").unwrap();
+        let original = installed_identity(&path).unwrap();
+        let running = RunningBinary {
+            installed: Some((path.clone(), original)),
+        };
+        assert!(running.admit_review().unwrap().is_some());
+        fs::rename(replacement, path).unwrap();
+        let updating = review_lock(&running.installed.as_ref().unwrap().0).unwrap();
+        updating.try_lock().unwrap();
+        assert!(!running.ready_replacement());
+        drop(updating);
+        assert!(running.ready_replacement());
+        assert!(running.admit_review().unwrap().is_none());
+    }
+
+    #[test]
+    fn busy_review_prevents_activation_and_lock_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2review");
+        let running = review_lock(&path).unwrap();
+        running.try_lock_shared().unwrap();
+        assert!(wait_for_reviews(&path, None, Instant::now()).is_err());
+        drop(running);
+        let exclusive = wait_for_reviews(&path, None, Instant::now()).unwrap();
+        assert!(matches!(
+            review_lock(&path).unwrap().try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(exclusive);
+        assert!(review_lock(&path).unwrap().try_lock_shared().is_ok());
+    }
+}

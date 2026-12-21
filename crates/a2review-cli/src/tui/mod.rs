@@ -158,6 +158,7 @@ struct Dashboard<'a> {
     path: &'a Path,
     state: State,
     capture: Option<Capture>,
+    capture_kind: Option<CaptureKind>,
     pending: Option<Pending>,
     onboard: bool,
 }
@@ -166,6 +167,11 @@ impl Dashboard<'_> {
     fn message(&mut self, msg: &str) {
         self.state.status = state::clean(msg);
         self.state.push_line(msg);
+    }
+    fn start_capture(&mut self, kind: CaptureKind) -> Result<(), String> {
+        self.capture = Some(Capture::start(self.path, kind)?);
+        self.capture_kind = Some(kind);
+        Ok(())
     }
     fn repos(&mut self, cfg: Option<&Config>) {
         self.state.repos = cfg
@@ -271,7 +277,7 @@ impl Dashboard<'_> {
                     if let Some(message) = value.as_str() {
                         self.message(message);
                     }
-                    self.capture = Some(Capture::start(self.path, kind)?);
+                    self.start_capture(kind)?;
                     if daemon {
                         self.refresh(false)?;
                     }
@@ -305,6 +311,7 @@ impl Dashboard<'_> {
             Ok(false) => {}
             done => {
                 self.capture = None;
+                self.capture_kind = None;
                 match done {
                     Ok(_) => self.message("스트림이 종료되었습니다."),
                     Err(e) => self.message(&e),
@@ -369,18 +376,56 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         path,
         state: State::default(),
         capture: None,
+        capture_kind: None,
         pending: None,
         onboard: false,
     };
+    let binary = crate::update_runtime::RunningBinary::capture();
     let color = std::env::var_os("NO_COLOR").is_none();
     app.refresh(true)?;
     if shutdown_requested() {
         return Ok(ExitCode::SUCCESS);
     }
     screen.enter(app.state.mouse).map_err(err)?;
+    let resume = match std::env::var("A2REVIEW_RESUME_STREAM").as_deref() {
+        Ok("watch") => Some(CaptureKind::Watch),
+        Ok("logs") => Some(CaptureKind::Logs),
+        _ => None,
+    };
+    if let Some(kind) = resume {
+        if let Err(e) = app.start_capture(kind) {
+            app.message(&e);
+        } else {
+            app.state.tab = ActiveTab::Stream;
+        }
+    }
     let mut draw = true;
     let mut last_hb_poll = std::time::Instant::now();
     while !shutdown_requested() {
+        if binary.ready_replacement() && app.pending.is_none() {
+            let mode = match app.capture_kind {
+                Some(CaptureKind::Watch) => Some("watch"),
+                Some(CaptureKind::Logs) => Some("logs"),
+                _ => None,
+            };
+            // A managed watch exits at its safe boundary rather than
+            // re-executing and beginning another review under the old TUI.
+            while !matches!(app.capture_kind, None | Some(CaptureKind::Logs))
+                && !shutdown_requested()
+                && binary.ready_replacement()
+            {
+                app.poll();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if shutdown_requested() {
+                break;
+            }
+            if binary.ready_replacement() {
+                drop(app);
+                screen.leave().map_err(err)?;
+                return binary.relaunch(mode);
+            }
+        }
         draw |= app.poll_probe();
         draw |= app.poll();
         if last_hb_poll.elapsed() >= Duration::from_secs(2) {
@@ -428,6 +473,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         match action {
             Action::Quit => break,
             Action::Stop => {
+                app.capture_kind = None;
                 let running = app.capture.take().is_some();
                 if app.pending.take().is_some() || running {
                     app.message("스트림을 중단했습니다.");

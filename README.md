@@ -8,7 +8,7 @@ A2Review sends a GitHub pull request to a reviewer from a different model family
 
 ## Quick start
 
-You need macOS or Linux, stable Rust, [GitHub CLI](https://cli.github.com/) 2.81 or newer, and one signed-in reviewer CLI from a different family than the implementer (e.g., `claude`, `codex`, `gemini`, or a custom CLI). The `agy` adapter is currently disabled by default and blocked during review (`isolation_unverified`) because tool-blocked read-only isolation cannot be verified; enable another eligible CLI (`enabled = true`) in `~/.config/a2review/config.toml` (for example, `gemini-cli` for Gemini-family reviews).
+You need macOS or Linux, [GitHub CLI](https://cli.github.com/) 2.81 or newer, and one signed-in reviewer CLI from a different family than the implementer (e.g., `claude`, `codex`, `gemini`, or a custom CLI). The `agy` adapter is currently disabled by default and blocked during review (`isolation_unverified`) because tool-blocked read-only isolation cannot be verified; enable another eligible CLI (`enabled = true`) in `~/.config/a2review/config.toml` (for example, `gemini-cli` for Gemini-family reviews).
 
 ```bash
 cargo install --locked --git https://github.com/Dobbymin/a2-review.git a2review-cli
@@ -16,6 +16,19 @@ a2review
 a2review review 42 --repo owner/repo --dry-run
 a2review review 42 --repo owner/repo
 ```
+
+The example builds from source and needs stable Rust. Once a [stable release](https://github.com/Dobbymin/a2-review/releases) is available, Apple Silicon Mac and Ubuntu 22.04 or newer on x86_64 or ARM64 can install without Rust instead:
+
+```bash
+mkdir a2review-download
+cd a2review-download
+gh release download --repo Dobbymin/a2-review --pattern install.sh
+bash install.sh
+```
+
+If you already installed with Cargo, use the same steps once to replace the binary in the Cargo bin directory. Close A2Review first. If the daemon is active, do the migration during a maintenance window. Do not force an active review to stop. Start the installer only when the daemon has been stopped. The installer does not change daemon definitions, settings, or history. It refuses migration if it cannot confirm that A2Review is idle. After migration, start the daemon again only if you intend to keep using it.
+
+From a release installation, use `a2review update` for later updates. It checks the official GitHub release digests and waits for active reviews before replacing the executable. It restores the old binary if the new binary fails its startup or configuration compatibility probe. Running watch and dashboard sessions reload at a safe boundary. Daemons keep their schedules and use the new binary at the next scheduled run.
 
 On first launch, sign in to GitHub if prompted and select a repository. Before running the last command, replace `owner/repo` and `42` with your repo and PR number, [label the implementation model](docs/review-policy.md), and check that the selected reviewer is installed and signed in. Dry-run reads GitHub metadata but calls no model and posts nothing. A live review can send your diff to the configured provider, use its quota, and post a comment.
 
@@ -40,6 +53,7 @@ On first launch, sign in to GitHub if prompted and select a repository. Before r
 | --- | --- |
 | Open the dashboard or line menu | `a2review` or `a2review --plain` |
 | Connect a repository | `a2review repo add owner/repo` |
+| Install the latest stable release | `a2review update` |
 | Track open PRs in the foreground | `a2review watch` |
 | Run background checks | `a2review daemon install --interval 60` |
 | Check the current review receipt | `a2review verify 42 --repo owner/repo` |

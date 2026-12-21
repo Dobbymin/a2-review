@@ -1,5 +1,6 @@
 use std::path::Path;
 
+#[derive(Clone, Copy)]
 pub(crate) enum CaptureKind {
     Watch,
     Once,
@@ -59,7 +60,8 @@ mod unix {
                         CaptureKind::DryRun => &["--once", "--dry-run"],
                         CaptureKind::Logs => unreachable!(),
                     };
-                    let (cmd, temp) = watch_command(config, args)?;
+                    let (mut cmd, temp) = watch_command(config, args)?;
+                    cmd.env("A2REVIEW_TUI_WATCH", "1");
                     (cmd, Some(temp))
                 }
             };
