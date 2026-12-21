@@ -482,6 +482,7 @@ mod tests {
             local_path: None,
             context_mode: ContextMode::DiffOnly,
             allowed_reviewers: Vec::new(),
+            deterministic_checks: vec![],
             allow_fork_prs: false,
             review_unknown: None,
             max_reviews_per_day: None,

@@ -5,8 +5,9 @@ mod tui;
 
 use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
-use a2review_core::engine::{poll_once_with_log, verify_pr};
+use a2review_core::engine::{poll_once_with_log, verify_with_config};
 use a2review_core::github::GhClient;
+use a2review_core::model::{GateStatus, ReviewActionReport, ReviewStatus};
 use a2review_core::store::StateStore;
 use chrono::Local;
 use clap::{Parser, Subcommand};
@@ -136,6 +137,60 @@ fn log_line(msg: &str) {
     let _ = io::stdout().flush();
 }
 
+fn review_summary(
+    status: ReviewStatus,
+    gate: GateStatus,
+    round: usize,
+    findings: usize,
+    cross_family: bool,
+) -> String {
+    let cross = if status == ReviewStatus::SameFamilyBlocked {
+        "SAME-FAMILY BLOCKED"
+    } else if cross_family {
+        "CROSS-FAMILY"
+    } else {
+        "NOT CONFIRMED"
+    };
+    let status = match status {
+        ReviewStatus::SameFamilyBlocked => "SAME-FAMILY BLOCKED".into(),
+        ReviewStatus::DeterministicFailed => "DETERMINISTIC FAILED".into(),
+        ReviewStatus::NeedsHuman => "NEEDS HUMAN".into(),
+        other => format!("{other:?}"),
+    };
+    let round = if round == 0 {
+        "-".into()
+    } else {
+        round.to_string()
+    };
+    format!("[{status}] gate={gate} cross={cross} round={round} findings={findings}")
+}
+
+fn log_review_reports(reports: &[ReviewActionReport]) {
+    for report in reports {
+        let warning = matches!(
+            report.status,
+            ReviewStatus::SameFamilyBlocked
+                | ReviewStatus::DeterministicFailed
+                | ReviewStatus::NeedsHuman
+        );
+        let warning = if warning { "WARNING " } else { "" };
+        let sha: String = report.head_sha.chars().take(7).collect();
+        log_line(&format!(
+            "{warning}{}#{}@{} {}",
+            report.repo,
+            report.pr_number,
+            sha,
+            review_summary(
+                report.status,
+                report.deterministic_gate_status,
+                report.round_number,
+                report.findings_count,
+                report.cross_family,
+            )
+        ));
+    }
+}
+
 fn resolve_repo(cfg: &Config, repo_arg: Option<&str>) -> std::result::Result<String, String> {
     if let Some(r) = repo_arg {
         return Ok(r.to_string());
@@ -170,16 +225,23 @@ fn run_watch_loop(
                 "{}",
                 serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
             );
+        } else {
+            log_review_reports(&reports);
         }
         return Ok(ExitCode::SUCCESS);
     }
 
     let poll_interval = |cfg: &Config| interval_override.unwrap_or(cfg.poll_interval_secs).max(5);
-    log_line(&format!(
+    let startup = format!(
         "Foreground watch started (interval={}s, dry_run={}) — Ctrl+C to stop",
         poll_interval(&cfg),
         dry_run
-    ));
+    );
+    if as_json {
+        eprintln!("{startup}");
+    } else {
+        log_line(&startup);
+    }
     loop {
         let poll_secs = poll_interval(&cfg);
         let mut logger = |msg: &str| {
@@ -195,9 +257,11 @@ fn run_watch_loop(
                         serde_json::to_string(&reports).unwrap_or_else(|_| "[]".into())
                     );
                 } else {
+                    log_review_reports(&reports);
                     log_line(&format!("next check in {}s...", poll_secs));
                 }
             }
+            Err(e) if as_json => eprintln!("poll error: {e}"),
             Err(e) => log_line(&format!("poll error: {e}")),
         }
         thread::sleep(Duration::from_secs(poll_secs));
@@ -286,6 +350,8 @@ fn run() -> std::result::Result<ExitCode, String> {
                     "{}",
                     serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
                 );
+            } else {
+                log_review_reports(&reports);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -324,8 +390,8 @@ fn run() -> std::result::Result<ExitCode, String> {
             let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
             let target_repo = resolve_repo(&cfg, repo.as_deref())?;
             let gh = GhClient::new(&cfg.gh_bin);
-            let (passed, msg) =
-                verify_pr(&gh, &target_repo, pr, require_docs).map_err(|e| e.to_string())?;
+            let (passed, msg) = verify_with_config(&gh, &target_repo, pr, require_docs, Some(&cfg))
+                .map_err(|e| e.to_string())?;
             println!("{msg}");
             Ok(if passed {
                 ExitCode::SUCCESS
@@ -352,12 +418,19 @@ fn run() -> std::result::Result<ExitCode, String> {
                 println!("Daemon: {daemon}");
                 println!("Tracked reviews: {}", store.data.records.len());
                 for rec in store.data.records.values().rev().take(10) {
+                    let sha: String = rec.head_sha.chars().take(7).collect();
                     println!(
-                        "  {}#{}@{} [{:?}] reviewer={} ({})",
+                        "  {}#{}@{} {} reviewer={} ({})",
                         rec.repo,
                         rec.pr_number,
-                        &rec.head_sha[..7.min(rec.head_sha.len())],
-                        rec.status,
+                        sha,
+                        review_summary(
+                            rec.status,
+                            rec.deterministic_gate_status,
+                            rec.round_number,
+                            rec.findings_count,
+                            rec.cross_family
+                        ),
                         rec.reviewer_id,
                         rec.updated_at.format("%Y-%m-%d %H:%M")
                     );
@@ -375,5 +448,34 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries_distinguish_blocked_human_and_unrun_gate() {
+        let blocked = review_summary(
+            ReviewStatus::SameFamilyBlocked,
+            GateStatus::Skipped,
+            1,
+            0,
+            false,
+        );
+        assert!(blocked.contains("[SAME-FAMILY BLOCKED]"));
+        assert!(blocked.contains("cross=SAME-FAMILY BLOCKED"));
+        let failed = review_summary(
+            ReviewStatus::DeterministicFailed,
+            GateStatus::Fail,
+            1,
+            0,
+            true,
+        );
+        assert!(failed.contains("[DETERMINISTIC FAILED] gate=FAIL cross=CROSS-FAMILY"));
+        let human = review_summary(ReviewStatus::NeedsHuman, GateStatus::Skipped, 4, 0, false);
+        assert!(human.contains("[NEEDS HUMAN] gate=SKIPPED cross=NOT CONFIRMED round=4"));
+        assert!(!human.contains("PASS"));
     }
 }

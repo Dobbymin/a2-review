@@ -1,39 +1,229 @@
+use crate::Result;
 use crate::adapters::{build_review_prompt, run_reviewer};
-use crate::config::{Config, RepoConfig};
+use crate::config::{Config, RepoConfig, ReviewerProfile};
 use crate::detect::{
-    count_distinct_reviewed_shas, detect_impl_families, extract_verdict_and_body,
-    format_review_comment, has_valid_cross_review_for_sha, is_docs_only, select_reviewer,
+    ReviewerSelectionError, detect_impl_families, format_review_comment,
+    has_valid_cross_review_for_sha, is_docs_only, parse_review_header, parse_review_verdict,
+    render_review_verdict, select_reviewer,
 };
+use crate::gate;
 use crate::github::GhClient;
 use crate::model::{
-    ContextMode, PrInfo, ReviewActionReport, ReviewRecord, ReviewStatus, SCHEMA_VERSION, Verdict,
+    ContextMode, GateStatus, ImplDetection, PrComment, PrInfo, ReviewActionReport, ReviewInput,
+    ReviewRecord, ReviewStatus, SCHEMA_VERSION, Verdict,
 };
 use crate::store::{ProcessLock, StateStore};
-use crate::worktree::WorktreeGuard;
-use crate::{A2ReviewError, Result};
-use chrono::Utc;
-use std::fs;
+use chrono::{DateTime, Utc};
+use std::collections::BTreeSet;
 
-fn make_report(
-    repo: &str,
-    pr: &PrInfo,
-    status: ReviewStatus,
-    reviewer_id: Option<String>,
-    verdict: Option<Verdict>,
-    message: impl Into<String>,
-    dry_run: bool,
-) -> ReviewActionReport {
-    ReviewActionReport {
-        schema_version: SCHEMA_VERSION,
-        repo: repo.to_string(),
-        pr_number: pr.number,
-        head_sha: pr.head_ref_oid.to_lowercase(),
-        status,
-        reviewer_id,
-        verdict,
-        message: message.into(),
-        dry_run,
+fn valid_oid(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// max_rereviews_per_pr counts *additional* rounds, not the first review.
+// Union the receipts with the local ledger: edited/deleted comments or an
+// incomplete comments page must not reset the automatic review allowance.
+fn prior_rounds(store: &StateStore, repo: &str, pr: &PrInfo, head: &str) -> usize {
+    let mut shas: BTreeSet<String> = pr
+        .comments
+        .iter()
+        .filter_map(|c| parse_review_header(&c.body))
+        .filter(|p| {
+            !p.reviewer_families.is_empty() && p.reviewer_families.is_disjoint(&p.impl_families)
+        })
+        .map(|p| p.sha)
+        .collect();
+    for r in store.data.records.values() {
+        if r.repo.eq_ignore_ascii_case(repo)
+            && r.pr_number == pr.number
+            && !r.reviewer_id.is_empty()
+            && matches!(
+                r.status,
+                ReviewStatus::Passed
+                    | ReviewStatus::ChangesRequested
+                    | ReviewStatus::Failed
+                    | ReviewStatus::Running
+                    | ReviewStatus::NeedsHuman
+            )
+        {
+            shas.insert(r.head_sha.to_ascii_lowercase());
+        }
     }
+    shas.remove(head);
+    shas.len()
+}
+
+struct Decision<'a> {
+    cfg: &'a Config,
+    repo: &'a str,
+    pr: &'a PrInfo,
+    det: ImplDetection,
+    reviewer: Option<&'a ReviewerProfile>,
+    head: String,
+    gate: GateStatus,
+    round: usize,
+    findings: usize,
+    dry_run: bool,
+}
+
+impl Decision<'_> {
+    fn report(
+        &self,
+        status: ReviewStatus,
+        verdict: Option<Verdict>,
+        message: impl Into<String>,
+    ) -> ReviewActionReport {
+        ReviewActionReport {
+            schema_version: SCHEMA_VERSION,
+            repo: self.repo.to_owned(),
+            pr_number: self.pr.number,
+            head_sha: self.head.clone(),
+            status,
+            reviewer_id: self.reviewer.map(|r| r.id.clone()),
+            verdict,
+            message: message.into(),
+            dry_run: self.dry_run,
+            deterministic_gate_status: self.gate,
+            round_number: self.round,
+            findings_count: self.findings,
+            cross_family: self.reviewer.is_some() && !self.det.families.is_empty(),
+        }
+    }
+
+    fn save(&self, store: &mut StateStore, report: &ReviewActionReport) -> Result<()> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let key = StateStore::record_key(
+            self.repo,
+            self.pr.number,
+            &self.head,
+            &self.cfg.policy_version,
+        );
+        store.data.records.insert(
+            key,
+            ReviewRecord {
+                schema_version: SCHEMA_VERSION,
+                repo: self.repo.to_owned(),
+                pr_number: self.pr.number,
+                head_sha: self.head.clone(),
+                policy_version: self.cfg.policy_version.clone(),
+                base_sha: self.pr.base_ref_oid.to_ascii_lowercase(),
+                impl_families: self.det.families.iter().cloned().collect(),
+                impl_label: self.det.display_label(),
+                reviewer_id: report.reviewer_id.clone().unwrap_or_default(),
+                reviewer_family: self.reviewer.map(|r| r.family.clone()),
+                reviewer_model: self.reviewer.map(|r| r.model.clone()).unwrap_or_default(),
+                status: report.status,
+                verdict: report.verdict,
+                message: report.message.clone(),
+                updated_at: Utc::now(),
+                deterministic_gate_status: report.deterministic_gate_status,
+                round_number: report.round_number,
+                findings_count: report.findings_count,
+                cross_family: report.cross_family,
+            },
+        );
+        store.save()
+    }
+
+    fn finish(
+        &self,
+        store: &mut StateStore,
+        gh: &GhClient,
+        status: ReviewStatus,
+        message: impl Into<String>,
+    ) -> Result<ReviewActionReport> {
+        let mut report = self.report(status, None, message);
+        self.save(store, &report)?;
+        ensure_attention_notice(store, gh, self.pr, &mut report)?;
+        Ok(report)
+    }
+}
+
+fn notice_marker(head: &str) -> String {
+    format!("<!-- a2review:attention:v1:{head} -->")
+}
+fn is_attention(body: &str, head: &str) -> bool {
+    body.lines().next() == Some(notice_marker(head).as_str())
+}
+
+// GitHub comment creation does not have an idempotency key. Reserve on disk
+// before the POST. A crash/ambiguous response can lose a notice, but never
+// silently creates a duplicate. We surface unconfirmed delivery for a human.
+fn ensure_attention_notice(
+    store: &mut StateStore,
+    gh: &GhClient,
+    pr: &PrInfo,
+    report: &mut ReviewActionReport,
+) -> Result<()> {
+    if report.dry_run {
+        return Ok(());
+    }
+    let reason = match report.status {
+        ReviewStatus::NeedsHuman => "Automatic review stopped. A human review is required.",
+        ReviewStatus::DeterministicFailed => {
+            "The configured deterministic gate could not pass. No model review was requested."
+        }
+        _ => return Ok(()),
+    };
+    let key = format!(
+        "attention:v1:{}#{}@{}",
+        report.repo.to_ascii_lowercase(),
+        pr.number,
+        report.head_sha
+    );
+    if pr
+        .comments
+        .iter()
+        .any(|c| c.viewer_did_author && is_attention(&c.body, &report.head_sha))
+    {
+        if store.data.notified.get(&key).map(String::as_str) != Some("posted") {
+            store.data.notified.insert(key, "posted".into());
+            store.save()?;
+        }
+        return Ok(());
+    }
+    if let Some(state) = store.data.notified.get(&key) {
+        if state != "posted" {
+            report.message.push_str(
+                "; notice delivery unconfirmed; inspect PR manually (not automatically resent)",
+            );
+        }
+        return Ok(());
+    }
+    match gh.fetch_head_sha(&report.repo, pr.number) {
+        Ok(sha) if sha == report.head_sha => {}
+        Ok(_) => {
+            report.message.push_str("; no notice: PR HEAD moved");
+            return Ok(());
+        }
+        Err(_) => {
+            report
+                .message
+                .push_str("; notice pending: could not confirm PR HEAD");
+            return Ok(());
+        }
+    }
+    let body = format!(
+        "{}\n**A2Review: human attention required**\n\n{reason}\n\nCommit: `{}`. This is a status notice, not a review decision.",
+        notice_marker(&report.head_sha),
+        report.head_sha
+    );
+    store
+        .data
+        .notified
+        .insert(key.clone(), "unconfirmed".into());
+    store.save()?;
+    if gh.post_comment(&report.repo, pr.number, &body).is_ok() {
+        store.data.notified.insert(key, "posted".into());
+        store.save()?;
+    } else {
+        report.message.push_str(
+            "; notice delivery unconfirmed; inspect PR manually (not automatically resent)",
+        );
+    }
+    Ok(())
 }
 
 pub fn review_single_pr(
@@ -56,383 +246,339 @@ pub fn review_single_pr_with_log(
     dry_run: bool,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<ReviewActionReport> {
-    let repo = &repo_cfg.repo;
-    let head_sha = pr.head_ref_oid.to_lowercase();
-    let short = &head_sha[..7.min(head_sha.len())];
+    let report = decide(cfg, repo_cfg, pr, gh, store, dry_run, on_log)?;
+    on_log(&format!(
+        "  #{} {:?} — {}",
+        pr.number, report.status, report.message
+    ));
+    Ok(report)
+}
 
-    if pr.is_draft {
-        on_log(&format!("  #{} @{short} — skip (draft)", pr.number));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Skipped,
-            None,
-            None,
-            "Draft PR skipped",
-            dry_run,
-        ));
+fn decide(
+    cfg: &Config,
+    repo_cfg: &RepoConfig,
+    pr: &PrInfo,
+    gh: &GhClient,
+    store: &mut StateStore,
+    dry_run: bool,
+    on_log: &mut dyn FnMut(&str),
+) -> Result<ReviewActionReport> {
+    cfg.validate_reviewer_policies()?;
+    repo_cfg.validate_gate_config()?;
+    let repo = &repo_cfg.repo;
+    let gated = !repo_cfg.deterministic_checks.is_empty();
+    let worktree = repo_cfg.context_mode == ContextMode::WorktreeReadonly;
+    let mut d = Decision {
+        cfg,
+        repo,
+        pr,
+        det: detect_impl_families(pr),
+        reviewer: None,
+        head: pr.head_ref_oid.to_ascii_lowercase(),
+        gate: GateStatus::Skipped,
+        round: 0,
+        findings: 0,
+        dry_run,
+    };
+    if !valid_oid(&d.head) {
+        return Ok(d.report(ReviewStatus::Failed, None, "Invalid 40-char headRefOid"));
     }
-    if pr.is_cross_repository && !repo_cfg.allow_fork_prs {
-        on_log(&format!(
-            "  #{} @{short} — skip (fork PR blocked)",
-            pr.number
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
+    if pr.is_draft {
+        return Ok(d.report(ReviewStatus::Skipped, None, "Draft PR skipped"));
+    }
+    if pr.is_cross_repository == Some(true) && !repo_cfg.allow_fork_prs {
+        return Ok(d.report(
             ReviewStatus::Skipped,
-            None,
             None,
             "Fork/cross-repository PR blocked by policy",
-            dry_run,
         ));
     }
-    if head_sha.len() != 40 || !head_sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        on_log(&format!("  #{} — fail (invalid headRefOid)", pr.number));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Failed,
+    if pr.is_cross_repository.is_none() {
+        if gated {
+            d.gate = GateStatus::Fail;
+            return d.finish(
+                store,
+                gh,
+                ReviewStatus::DeterministicFailed,
+                "Missing same-repository attestation",
+            );
+        }
+        if !repo_cfg.allow_fork_prs {
+            return Ok(d.report(
+                ReviewStatus::Skipped,
+                None,
+                "Missing repository origin attestation",
+            ));
+        }
+    }
+    if repo_cfg.context_mode == ContextMode::WorktreeReadonly
+        && pr.is_cross_repository != Some(false)
+    {
+        return Ok(d.report(
+            ReviewStatus::Skipped,
             None,
-            None,
-            "Invalid 40-char headRefOid",
-            dry_run,
+            "Worktree context requires a confirmed same-repository PR",
         ));
     }
     if is_docs_only(pr) {
-        on_log(&format!("  #{} @{short} — skip (docs-only)", pr.number));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Skipped,
-            None,
-            None,
-            "Docs-only PR skipped",
-            dry_run,
-        ));
+        return Ok(d.report(ReviewStatus::Skipped, None, "Docs-only PR skipped"));
     }
-
-    let key = StateStore::record_key(repo, pr.number, &head_sha, &cfg.policy_version);
+    let key = StateStore::record_key(repo, pr.number, &d.head, &cfg.policy_version);
     if let Some(prev) = store.data.records.get(&key)
-        && matches!(
-            prev.status,
-            ReviewStatus::Passed
-                | ReviewStatus::ChangesRequested
-                | ReviewStatus::Failed
-                | ReviewStatus::AuthRequired
-                | ReviewStatus::QuotaExceeded
-        )
+        && (!worktree || prev.base_sha.eq_ignore_ascii_case(&pr.base_ref_oid))
+        && prev.status != ReviewStatus::Skipped
+        && !(gated
+            && prev.deterministic_gate_status == GateStatus::Skipped
+            && matches!(
+                prev.status,
+                ReviewStatus::Passed | ReviewStatus::ChangesRequested
+            ))
     {
-        on_log(&format!(
-            "  #{} @{short} — skip (already {:?})",
-            pr.number, prev.status
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Skipped,
-            Some(prev.reviewer_id.clone()),
+        let status = match prev.status {
+            ReviewStatus::SameFamilyBlocked
+            | ReviewStatus::DeterministicFailed
+            | ReviewStatus::NeedsHuman => prev.status,
+            // A previously interrupted adapter may already have run; don't launch it again automatically.
+            ReviewStatus::Running => ReviewStatus::NeedsHuman,
+            _ => ReviewStatus::Skipped,
+        };
+        let mut report = d.report(
+            status,
             prev.verdict,
             format!(
-                "Already processed for SHA {} ({:?})",
-                &head_sha[..7],
-                prev.status
+                "Already processed for SHA {} ({:?}): {}",
+                &d.head[..7],
+                prev.status,
+                prev.message
             ),
-            dry_run,
+        );
+        report.reviewer_id = (!prev.reviewer_id.is_empty()).then(|| prev.reviewer_id.clone());
+        report.deterministic_gate_status = prev.deterministic_gate_status;
+        report.round_number = prev.round_number;
+        report.findings_count = prev.findings_count;
+        report.cross_family = prev.cross_family;
+        if prev.status == ReviewStatus::Running && !dry_run {
+            let rec = store.data.records.get_mut(&key).expect("record exists");
+            rec.status = ReviewStatus::NeedsHuman;
+            rec.message = "Previous model review was interrupted; inspect PR manually".into();
+            rec.updated_at = Utc::now();
+            report.message.clone_from(&rec.message);
+            store.save()?;
+        }
+        ensure_attention_notice(store, gh, pr, &mut report)?;
+        return Ok(report);
+    }
+    let existing_review = has_valid_cross_review_for_sha(&pr.comments, &d.head);
+    // Gated policies must not be bypassed by an existing, ungated comment.
+    if !worktree && let Some(verdict) = existing_review {
+        return Ok(d.report(
+            ReviewStatus::Skipped,
+            Some(verdict),
+            "Existing cross-model review on this SHA",
         ));
     }
-
-    if let Some(existing_verdict) = has_valid_cross_review_for_sha(&pr.comments, &head_sha) {
-        on_log(&format!(
-            "  #{} @{short} — skip (already reviewed: {existing_verdict})",
-            pr.number
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
+    if d.det.families.is_empty() && !repo_cfg.review_unknown.unwrap_or(cfg.review_unknown) {
+        return Ok(d.report(
             ReviewStatus::Skipped,
-            None,
-            Some(existing_verdict),
-            format!("Valid cross-model review already exists on PR ({existing_verdict})"),
-            dry_run,
-        ));
-    }
-
-    let det = detect_impl_families(pr);
-    let review_unknown = repo_cfg.review_unknown.unwrap_or(cfg.review_unknown);
-    if det.families.is_empty() && !review_unknown {
-        on_log(&format!(
-            "  #{} @{short} — skip (impl model unknown)",
-            pr.number
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Skipped,
-            None,
             None,
             "Implementation model family not detected (set Implemented-By header or impl:* label)",
-            dry_run,
         ));
     }
-
-    let prior_reviews = count_distinct_reviewed_shas(&pr.comments);
-    if prior_reviews > cfg.max_rereviews_per_pr {
-        on_log(&format!(
-            "  #{} @{short} — skip (re-review limit reached: {prior_reviews})",
-            pr.number
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Skipped,
-            None,
-            None,
-            format!("Re-review limit reached ({prior_reviews} reviews); human decision required"),
-            dry_run,
-        ));
+    let prior = prior_rounds(store, repo, pr, &d.head);
+    d.round = prior.saturating_add(1);
+    if prior > cfg.max_rereviews_per_pr {
+        return d.finish(
+            store,
+            gh,
+            ReviewStatus::NeedsHuman,
+            format!("Re-review limit reached after {prior} rounds; human review required"),
+        );
     }
-
+    let reviewer = match select_reviewer(
+        &d.det.families,
+        repo_cfg,
+        &cfg.reviewers,
+        cfg.allowed_reviewer_pairs.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(ReviewerSelectionError::SameFamily) => {
+            return d.finish(
+                store,
+                gh,
+                ReviewStatus::SameFamilyBlocked,
+                "Only same-family reviewers remain; review blocked",
+            );
+        }
+        Err(ReviewerSelectionError::NoEligible) => {
+            return Ok(d.report(
+                ReviewStatus::Skipped,
+                None,
+                "No eligible cross-family reviewer under configured policy",
+            ));
+        }
+    };
+    d.reviewer = Some(reviewer);
     if let Some(cap) = repo_cfg.max_reviews_per_day
         && store.today_count(repo) >= cap
     {
-        on_log(&format!(
-            "  #{} @{short} — quota (daily cap {cap} reached)",
-            pr.number
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
+        return Ok(d.report(
             ReviewStatus::QuotaExceeded,
             None,
-            None,
-            format!("Daily review cap ({cap}) reached for {repo}"),
-            dry_run,
+            format!("Daily review cap ({cap}) reached"),
         ));
     }
-
-    let Some(reviewer) = select_reviewer(&det.families, repo_cfg, &cfg.reviewers) else {
-        on_log(&format!(
-            "  #{} @{short} — skip (no eligible cross-family reviewer)",
-            pr.number
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Skipped,
-            None,
-            None,
-            format!(
-                "No eligible cross-model reviewer for impl families {:?}",
-                det.families
-            ),
-            dry_run,
-        ));
-    };
-
-    let impl_label = if det.families.is_empty() {
-        "Unknown (opted-in)".to_string()
-    } else {
-        det.display_label()
-    };
-
     if dry_run {
-        on_log(&format!(
-            "  #{} @{short} — [dry-run] impl={impl_label} -> reviewer={} ({}/{})",
-            pr.number, reviewer.id, reviewer.family, reviewer.model
-        ));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::Running,
-            Some(reviewer.id.clone()),
-            None,
-            format!(
-                "[DRY-RUN] Would review {}#{}@{} (impl={} [{}]) with {} ({} / {}) in {:?} mode",
-                repo,
-                pr.number,
-                &head_sha[..7],
-                impl_label,
-                det.source,
-                reviewer.id,
-                reviewer.family,
-                reviewer.model,
-                repo_cfg.context_mode
-            ),
-            true,
-        ));
+        return Ok(d.report(ReviewStatus::Running,None,format!("[DRY-RUN] Would review {repo}#{}@{} with {} ({} / {}), {:?}; no gate or model executed", pr.number, &d.head[..7],reviewer.id,reviewer.family,reviewer.model,repo_cfg.context_mode)));
     }
-
-    on_log(&format!(
-        "  #{} @{short} — impl={impl_label} -> reviewer={} ({}/{})",
-        pr.number, reviewer.id, reviewer.family, reviewer.model
-    ));
-    on_log(&format!("  #{} fetching diff...", pr.number));
-    let diff = gh.fetch_pr_diff(repo, pr.number, cfg.max_diff_chars)?;
-    let prompt = build_review_prompt(repo, pr, &impl_label, &diff, repo_cfg.context_mode);
-
-    // Prepare isolated execution directory
-    let (_wt_guard, empty_dir, work_dir) = match repo_cfg.context_mode {
-        ContextMode::DiffOnly => {
-            let dir = cfg
-                .state_dir
-                .join("sandbox")
-                .join(format!("pr-{}", pr.number));
-            fs::create_dir_all(&dir)?;
-            (None, Some(dir.clone()), dir)
+    let mut check_names = Vec::new();
+    let diff = if worktree {
+        on_log(if gated {
+            "  Checking pinned base/head"
+        } else {
+            "  Reading pinned worktree diff (checks skipped)"
+        });
+        let read = if gated {
+            gate::run_checks
+        } else {
+            gate::read_pinned_diff
+        };
+        match read(
+            repo_cfg,
+            &cfg.state_dir,
+            &d.head,
+            &pr.base_ref_oid,
+            pr.is_cross_repository != Some(false),
+            cfg.max_diff_chars,
+        ) {
+            Ok(result) => {
+                if result.diff.is_empty() {
+                    return Ok(d.report(
+                        ReviewStatus::Skipped,
+                        None,
+                        "Pinned comparison contains no changes",
+                    ));
+                }
+                if gated {
+                    d.gate = GateStatus::Pass;
+                    check_names = result.check_results;
+                }
+                result.diff
+            }
+            Err(e) if !gated => {
+                return d.finish(
+                    store,
+                    gh,
+                    ReviewStatus::Failed,
+                    format!("Cannot prepare pinned worktree input: {e}"),
+                );
+            }
+            Err(e) => {
+                d.gate = GateStatus::Fail;
+                return d.finish(
+                    store,
+                    gh,
+                    ReviewStatus::DeterministicFailed,
+                    format!("Deterministic gate failed: {e}"),
+                );
+            }
         }
-        ContextMode::WorktreeReadonly => {
-            on_log(&format!("  #{} preparing read-only worktree...", pr.number));
-            let local_path = repo_cfg.local_path.as_deref().ok_or_else(|| {
-                A2ReviewError::Config(format!(
-                    "repo `{repo}` uses worktree-readonly but `local_path` is not configured"
-                ))
-            })?;
-            let guard =
-                WorktreeGuard::create(local_path, &cfg.state_dir, repo, pr.number, &head_sha)?;
-            let p = guard.path().to_path_buf();
-            (Some(guard), None, p)
-        }
+    } else {
+        on_log("  Fetching PR diff");
+        gh.fetch_pr_diff(repo, pr.number, cfg.max_diff_chars)?
     };
-
-    on_log(&format!(
-        "  #{} running {} ({})...",
-        pr.number, reviewer.id, reviewer.model
-    ));
-    let output = run_reviewer(reviewer, &prompt, &work_dir);
-    if let Some(dir) = empty_dir {
-        let _ = fs::remove_dir_all(dir);
+    let reviewed = crate::diff_paths::reviewed_paths(&diff);
+    let mut input = ReviewInput::new(pr, &diff, d.gate, cfg.strip_author_metadata);
+    input.changed_files = reviewed.iter().cloned().collect();
+    input.check_results.checks = check_names;
+    let prompt = build_review_prompt(&input, ContextMode::DiffOnly);
+    // CLI adapters may load their working directory's project configuration
+    // before reading the prompt. Never start one in a PR-controlled checkout.
+    let empty = tempfile::Builder::new()
+        .prefix("a2review-input-")
+        .tempdir()?;
+    let work_dir = empty.path();
+    on_log(&format!("  Running reviewer {}", reviewer.id));
+    // Persist the attempt before launching: even an interrupted process consumes a round.
+    d.save(
+        store,
+        &d.report(ReviewStatus::Running, None, "Model review started"),
+    )?;
+    let out = run_reviewer(reviewer, &prompt, work_dir);
+    if !out.ok {
+        return d.finish(store, gh, out.status, out.error);
     }
-
-    if !output.ok {
-        on_log(&format!(
-            "  #{} failed ({:?}): {}",
-            pr.number, output.status, output.error
-        ));
-        let rec = ReviewRecord {
-            schema_version: SCHEMA_VERSION,
-            repo: repo.clone(),
-            pr_number: pr.number,
-            head_sha: head_sha.clone(),
-            policy_version: cfg.policy_version.clone(),
-            impl_families: det.families.iter().cloned().collect(),
-            impl_label,
-            reviewer_id: reviewer.id.clone(),
-            reviewer_family: Some(reviewer.family.clone()),
-            reviewer_model: reviewer.model.clone(),
-            status: output.status,
-            verdict: None,
-            message: output.error.clone(),
-            updated_at: Utc::now(),
-        };
-        store.data.records.insert(key, rec);
-        store.save()?;
-        return Ok(make_report(
-            repo,
-            pr,
-            output.status,
-            Some(reviewer.id.clone()),
-            None,
-            output.error,
-            false,
-        ));
-    }
-
-    let Some((verdict, body)) = extract_verdict_and_body(&output.text) else {
-        let msg = "Reviewer output missing required `Verdict: PASS|CHANGES_REQUESTED`";
-        on_log(&format!("  #{} failed: {msg}", pr.number));
-        let rec = ReviewRecord {
-            schema_version: SCHEMA_VERSION,
-            repo: repo.clone(),
-            pr_number: pr.number,
-            head_sha: head_sha.clone(),
-            policy_version: cfg.policy_version.clone(),
-            impl_families: det.families.iter().cloned().collect(),
-            impl_label,
-            reviewer_id: reviewer.id.clone(),
-            reviewer_family: Some(reviewer.family.clone()),
-            reviewer_model: reviewer.model.clone(),
-            status: ReviewStatus::Failed,
-            verdict: None,
-            message: msg.to_string(),
-            updated_at: Utc::now(),
-        };
-        store.data.records.insert(key, rec);
-        store.save()?;
-        return Ok(make_report(
-            repo,
-            pr,
+    let Some(structured) = parse_review_verdict(&out.text) else {
+        return d.finish(
+            store,
+            gh,
             ReviewStatus::Failed,
-            Some(reviewer.id.clone()),
-            None,
-            msg,
-            false,
-        ));
-    };
-
-    on_log(&format!(
-        "  #{} verdict={verdict} — verifying HEAD & posting comment...",
-        pr.number
-    ));
-    // Re-verify HEAD SHA right before posting to prevent stale approvals
-    let latest_sha = gh.fetch_head_sha(repo, pr.number)?;
-    if latest_sha != head_sha {
-        let msg = format!(
-            "PR HEAD moved during review ({} -> {}); comment discarded",
-            &head_sha[..7],
-            &latest_sha[..7.min(latest_sha.len())]
+            "Reviewer output is not a valid structured ReviewVerdict",
         );
-        on_log(&format!("  #{} stale HEAD — discarded", pr.number));
-        return Ok(make_report(
-            repo,
-            pr,
-            ReviewStatus::StaleHead,
-            Some(reviewer.id.clone()),
-            Some(verdict),
-            msg,
-            false,
-        ));
+    };
+    if structured
+        .findings
+        .iter()
+        .any(|finding| !reviewed.contains(&finding.file_path))
+    {
+        return d.finish(
+            store,
+            gh,
+            ReviewStatus::Failed,
+            "Finding references a file outside the reviewed diff",
+        );
     }
-
-    let comment = format_review_comment(&impl_label, reviewer, &head_sha, verdict, &body);
+    d.findings = structured.findings.len();
+    let current = if worktree {
+        let latest = gh.view_pr(repo, pr.number)?;
+        latest.number == pr.number
+            && latest.head_ref_oid.eq_ignore_ascii_case(&d.head)
+            && latest.base_ref_oid.eq_ignore_ascii_case(&pr.base_ref_oid)
+            && latest.is_cross_repository == Some(false)
+            && !latest.is_draft
+    } else {
+        gh.fetch_head_sha(repo, pr.number)? == d.head
+    };
+    if !current {
+        return d.finish(
+            store,
+            gh,
+            ReviewStatus::StaleHead,
+            "PR identity, draft state, or base/head changed; review discarded",
+        );
+    }
+    let verdict = structured.verdict;
+    let mut body = render_review_verdict(&structured);
+    if worktree {
+        body = format!("{}\n{}", context_marker(&pr.base_ref_oid, gated), body);
+    }
+    let label = if d.det.families.is_empty() {
+        "Unknown (opted-in)".into()
+    } else {
+        d.det.display_label()
+    };
+    let comment = format_review_comment(&label, reviewer, &d.head, verdict, &body);
+    if comment.len() > 65_536 {
+        return d.finish(
+            store,
+            gh,
+            ReviewStatus::Failed,
+            "Rendered review exceeds the comment size limit",
+        );
+    }
     gh.post_comment(repo, pr.number, &comment)?;
     store.increment_today(repo);
-    on_log(&format!("  #{} done ({verdict} posted)", pr.number));
-
-    let final_status = match verdict {
+    let status = match verdict {
         Verdict::Pass => ReviewStatus::Passed,
         Verdict::ChangesRequested => ReviewStatus::ChangesRequested,
     };
-    let rec = ReviewRecord {
-        schema_version: SCHEMA_VERSION,
-        repo: repo.clone(),
-        pr_number: pr.number,
-        head_sha: head_sha.clone(),
-        policy_version: cfg.policy_version.clone(),
-        impl_families: det.families.iter().cloned().collect(),
-        impl_label,
-        reviewer_id: reviewer.id.clone(),
-        reviewer_family: Some(reviewer.family.clone()),
-        reviewer_model: reviewer.model.clone(),
-        status: final_status,
-        verdict: Some(verdict),
-        message: format!("Posted {verdict} review"),
-        updated_at: Utc::now(),
-    };
-    store.data.records.insert(key, rec);
-    store.save()?;
-
-    Ok(make_report(
-        repo,
-        pr,
-        final_status,
-        Some(reviewer.id.clone()),
+    let report = d.report(
+        status,
         Some(verdict),
         format!("Posted {verdict} review via {}", reviewer.id),
-        false,
-    ))
+    );
+    d.save(store, &report)?;
+    Ok(report)
 }
-
 pub fn poll_once(
     cfg: &Config,
     repo_filter: Option<&str>,
@@ -481,18 +627,164 @@ pub fn poll_once_with_log(
     Ok(reports)
 }
 
+fn context_marker(base: &str, gated: bool) -> String {
+    format!(
+        "<!-- a2review:context:v1;base={};gate={} -->",
+        base.to_ascii_lowercase(),
+        if gated { "diff-whitespace" } else { "skipped" }
+    )
+}
+
+// Preserve the legacy library API. The configured CLI also checks the pinned
+// base and gate marker when verifying a worktree-based policy.
 pub fn verify_pr(
     gh: &GhClient,
     repo: &str,
     pr_number: u64,
     require_docs: bool,
 ) -> Result<(bool, String)> {
+    verify_with_config(gh, repo, pr_number, require_docs, None)
+}
+
+// A reviewer header alone is not authority to clear a blocker. These
+// association values and actor logins come from GitHub, not comment prose.
+fn trusted_independent_author(pr: &PrInfo, comment: &PrComment) -> bool {
+    let Some(pr_author) = &pr.author else {
+        return false;
+    };
+    let Some(author) = &comment.author else {
+        return false;
+    };
+    !author.login.is_empty()
+        && !pr_author.login.is_empty()
+        && !author.login.eq_ignore_ascii_case(&pr_author.login)
+        && matches!(
+            comment.author_association.as_deref(),
+            Some("OWNER" | "MEMBER" | "COLLABORATOR")
+        )
+}
+
+pub fn verify_with_config(
+    gh: &GhClient,
+    repo: &str,
+    pr_number: u64,
+    require_docs: bool,
+    cfg: Option<&Config>,
+) -> Result<(bool, String)> {
     let pr = gh.view_pr(repo, pr_number)?;
+    if pr.number != pr_number {
+        return Ok((false, "FAIL: different PR returned by GitHub".into()));
+    }
     if !require_docs && is_docs_only(&pr) {
         return Ok((true, format!("SKIP: {repo}#{pr_number} is docs-only")));
     }
     let head_sha = pr.head_ref_oid.to_lowercase();
-    match has_valid_cross_review_for_sha(&pr.comments, &head_sha) {
+    if !valid_oid(&head_sha) {
+        return Ok((false, "FAIL: invalid PR HEAD SHA".into()));
+    }
+    let repo_cfg = cfg.and_then(|c| c.repos.iter().find(|r| r.repo.eq_ignore_ascii_case(repo)));
+    let required_marker =
+        if let Some(r) = repo_cfg.filter(|r| r.context_mode == ContextMode::WorktreeReadonly) {
+            if !valid_oid(&pr.base_ref_oid) || pr.is_cross_repository != Some(false) {
+                return Ok((
+                    false,
+                    "FAIL: unverified worktree base or fork provenance".into(),
+                ));
+            }
+            Some(context_marker(
+                &pr.base_ref_oid,
+                !r.deterministic_checks.is_empty(),
+            ))
+        } else {
+            None
+        };
+    // A completed local blocker can be superseded, but only by a matching
+    // receipt created strictly after every relevant blocker. An active model
+    // review never gains a timing exception.
+    let mut blocker_at: Option<DateTime<Utc>> = None;
+    let mut local_blocker = None;
+    if let Some(cfg) = cfg
+        && cfg.state_dir.join("state.json").try_exists()?
+    {
+        let store = StateStore::load(&cfg.state_dir)?;
+        let key = StateStore::record_key(repo, pr.number, &head_sha, &cfg.policy_version);
+        if let Some(r) = store.data.records.get(&key)
+            && (required_marker.is_none() || r.base_sha.eq_ignore_ascii_case(&pr.base_ref_oid))
+        {
+            match r.status {
+                ReviewStatus::Running => {
+                    return Ok((false, "FAIL: local review status is Running".into()));
+                }
+                ReviewStatus::NeedsHuman
+                | ReviewStatus::DeterministicFailed
+                | ReviewStatus::SameFamilyBlocked => {
+                    blocker_at = Some(r.updated_at);
+                    local_blocker = Some(r.status);
+                }
+                _ => {}
+            }
+        }
+    }
+    for comment in &pr.comments {
+        if comment.viewer_did_author && is_attention(&comment.body, &head_sha) {
+            let Some(created_at) = comment.created_at else {
+                return Ok((
+                    false,
+                    "FAIL: trusted attention notice has no creation timestamp".into(),
+                ));
+            };
+            blocker_at = Some(blocker_at.map_or(created_at, |at| at.max(created_at)));
+        }
+    }
+    // New receipts have a fixed header, a machine receipt line, then the
+    // pinned context line. Do not look for it anywhere in review prose.
+    let current = pr.comments.iter().filter(|c| {
+        required_marker.as_ref().is_none_or(|marker| {
+            c.body.split_once("\n\n").is_some_and(|(_, body)| {
+                let mut lines = body.lines();
+                lines
+                    .next()
+                    .is_some_and(|line| line.starts_with("<!-- a2review:sha="))
+                    && lines.next() == Some(marker.as_str())
+            })
+        })
+    });
+    let mut latest = None;
+    let mut latest_at = None;
+    let mut undated = false;
+    for comment in current {
+        let Some(verdict) =
+            has_valid_cross_review_for_sha(std::slice::from_ref(comment), &head_sha)
+        else {
+            continue;
+        };
+        if let Some(blocked_at) = blocker_at {
+            if !trusted_independent_author(&pr, comment) {
+                continue;
+            }
+            match comment.created_at {
+                Some(at) if at > blocked_at && latest_at.is_none_or(|prior| at >= prior) => {
+                    // A same-second conflict cannot prove that a PASS came
+                    // after a CHANGES_REQUESTED response.
+                    if latest_at != Some(at) || latest != Some(Verdict::ChangesRequested) {
+                        latest = Some(verdict);
+                    }
+                    latest_at = Some(at);
+                }
+                None => undated = true,
+                Some(_) => {}
+            }
+        } else {
+            latest = Some(verdict);
+        }
+    }
+    if undated {
+        return Ok((
+            false,
+            "FAIL: matching review receipt has no creation timestamp after a blocker".into(),
+        ));
+    }
+    match latest {
         Some(Verdict::Pass) => Ok((
             true,
             format!("PASS: {repo}#{pr_number} SHA {head_sha} has valid cross-model PASS"),
@@ -502,6 +794,13 @@ pub fn verify_pr(
             format!(
                 "FAIL: {repo}#{pr_number} SHA {} latest verdict is CHANGES_REQUESTED",
                 &head_sha[..7]
+            ),
+        )),
+        None if local_blocker.is_some() => Ok((
+            false,
+            format!(
+                "FAIL: local review status is {:?}; no newer valid cross-model receipt",
+                local_blocker.expect("status is set")
             ),
         )),
         None => Ok((
@@ -519,6 +818,7 @@ mod tests {
     use super::*;
     use crate::config::{AdapterKind, ReviewerProfile};
     use crate::model::{ModelFamily, PrCommit, PrFile};
+    use std::fs;
 
     fn test_config(state_dir: std::path::PathBuf) -> (Config, RepoConfig) {
         let repo_cfg = RepoConfig {
@@ -526,6 +826,7 @@ mod tests {
             local_path: None,
             context_mode: ContextMode::DiffOnly,
             allowed_reviewers: vec![],
+            deterministic_checks: vec![],
             allow_fork_prs: false,
             review_unknown: None,
             max_reviews_per_day: Some(1),
@@ -535,6 +836,8 @@ mod tests {
             policy_version: "v1".into(),
             gh_bin: "gh".into(),
             poll_interval_secs: 60,
+            allowed_reviewer_pairs: None,
+            strip_author_metadata: true,
             max_rereviews_per_pr: 2,
             max_diff_chars: 10_000,
             review_unknown: false,
@@ -569,10 +872,12 @@ mod tests {
     fn base_pr() -> PrInfo {
         PrInfo {
             number: 10,
+            author: None,
             title: "feat: add cache".into(),
             body: "Implemented-By: Claude Code".into(),
             is_draft: false,
-            is_cross_repository: false,
+            is_cross_repository: Some(false),
+            base_ref_oid: "a".repeat(40),
             head_ref_oid: "b".repeat(40),
             head_ref_name: "feat/10".into(),
             base_ref_name: "main".into(),
@@ -604,7 +909,7 @@ mod tests {
         assert!(rep.dry_run);
 
         let mut fork_pr = base_pr();
-        fork_pr.is_cross_repository = true;
+        fork_pr.is_cross_repository = Some(true);
         let rep2 = review_single_pr(&cfg, &repo_cfg, &fork_pr, &gh, &mut store, true).unwrap();
         assert_eq!(rep2.status, ReviewStatus::Skipped);
         assert!(rep2.message.contains("Fork"));

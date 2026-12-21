@@ -4,6 +4,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +71,15 @@ impl StateStore {
         let path = state_dir.join("state.json");
         let data = if path.exists() {
             let raw = fs::read_to_string(&path)?;
-            serde_json::from_str(&raw).unwrap_or_default()
+            {
+                let parsed: StateData = serde_json::from_str(&raw)?;
+                if parsed.schema_version != SCHEMA_VERSION {
+                    return Err(A2ReviewError::Config(
+                        "Unsupported state schema; refusing to discard review history".into(),
+                    ));
+                }
+                parsed
+            }
         } else {
             StateData::default()
         };
@@ -81,10 +90,14 @@ impl StateStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        let raw = serde_json::to_string_pretty(&self.data)?;
-        fs::write(&tmp, raw)?;
-        fs::rename(tmp, &self.path)?;
+        let parent = self.path.parent().expect("state path has a directory");
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, &self.data)?;
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.path).map_err(|err| err.error)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
         Ok(())
     }
 
@@ -152,6 +165,7 @@ mod tests {
                 pr_number: 7,
                 head_sha: "a".repeat(40),
                 policy_version: "v1".into(),
+                base_sha: String::new(),
                 impl_families: vec![ModelFamily::Claude],
                 impl_label: "Claude Code".into(),
                 reviewer_id: "agy-gemini".into(),
@@ -160,6 +174,10 @@ mod tests {
                 status: ReviewStatus::Passed,
                 verdict: Some(Verdict::Pass),
                 message: "ok".into(),
+                deterministic_gate_status: Default::default(),
+                round_number: 1,
+                findings_count: 0,
+                cross_family: true,
                 updated_at: Utc::now(),
             },
         );

@@ -15,3 +15,6 @@ tempfile = "3"
 thiserror.workspace = true
 toml.workspace = true
 toml_edit = "0.22"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"

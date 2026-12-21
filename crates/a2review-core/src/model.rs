@@ -71,6 +71,120 @@ pub enum ReviewStatus {
     QuotaExceeded,
     StaleHead,
     Failed,
+    SameFamilyBlocked,
+    DeterministicFailed,
+    NeedsHuman,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GateStatus {
+    Pass,
+    Fail,
+    #[default]
+    Skipped,
+}
+
+impl fmt::Display for GateStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Skipped => "SKIPPED",
+        })
+    }
+}
+
+/// Data-only reviewer input. Body, author, labels, comments, commit messages
+/// and detected implementer are deliberately not representable here.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewInput {
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub changed_files: Vec<String>,
+    pub diff: String,
+    pub check_results: ReviewChecks,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewChecks {
+    pub status: GateStatus,
+    /// Fixed check names/status only, never captured command output.
+    pub checks: Vec<String>,
+}
+
+impl ReviewInput {
+    pub fn new(
+        pr: &PrInfo,
+        diff: &str,
+        check_results: GateStatus,
+        strip_author_metadata: bool,
+    ) -> Self {
+        Self {
+            title: if strip_author_metadata {
+                crate::detect::redact_attribution(&pr.title)
+            } else {
+                pr.title.clone()
+            },
+            head_branch: pr.head_ref_name.clone(),
+            base_branch: pr.base_ref_name.clone(),
+            changed_files: pr.files.iter().map(|f| f.path.clone()).collect(),
+            diff: diff.into(),
+            check_results: ReviewChecks {
+                status: check_results,
+                checks: vec![],
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingSeverity {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingCategory {
+    Correctness,
+    Regression,
+    Permissions,
+    Boundary,
+    Reliability,
+    Maintainability,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewFinding {
+    pub severity: FindingSeverity,
+    pub category: FindingCategory,
+    pub file_path: String,
+    pub line_range: LineRange,
+    pub evidence: String,
+    pub repro_scenario: String,
+    pub required_action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewVerdict {
+    pub verdict: Verdict,
+    pub findings: Vec<ReviewFinding>,
+    pub checked_risks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,19 +192,23 @@ pub enum ReviewStatus {
 pub struct PrInfo {
     pub number: u64,
     #[serde(default)]
+    pub author: Option<PrAuthor>,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub body: String,
     #[serde(default)]
     pub is_draft: bool,
     #[serde(default)]
-    pub is_cross_repository: bool,
+    pub is_cross_repository: Option<bool>,
     #[serde(default)]
     pub head_ref_oid: String,
     #[serde(default)]
     pub head_ref_name: String,
     #[serde(default)]
     pub base_ref_name: String,
+    #[serde(default)]
+    pub base_ref_oid: String,
     #[serde(default)]
     pub changed_files: Option<usize>,
     #[serde(default)]
@@ -117,6 +235,12 @@ pub struct PrFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrComment {
+    #[serde(default, rename = "viewerDidAuthor")]
+    pub viewer_did_author: bool,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default, rename = "authorAssociation")]
+    pub author_association: Option<String>,
     #[serde(default)]
     pub body: String,
     #[serde(default)]
@@ -166,12 +290,22 @@ pub struct ReviewRecord {
     pub pr_number: u64,
     pub head_sha: String,
     pub policy_version: String,
+    #[serde(default)]
+    pub base_sha: String,
     pub impl_families: Vec<ModelFamily>,
     pub impl_label: String,
     pub reviewer_id: String,
     pub reviewer_family: Option<ModelFamily>,
     pub reviewer_model: String,
     pub status: ReviewStatus,
+    #[serde(default)]
+    pub deterministic_gate_status: GateStatus,
+    #[serde(default)]
+    pub round_number: usize,
+    #[serde(default)]
+    pub findings_count: usize,
+    #[serde(default)]
+    pub cross_family: bool,
     pub verdict: Option<Verdict>,
     pub message: String,
     pub updated_at: DateTime<Utc>,
@@ -184,6 +318,14 @@ pub struct ReviewActionReport {
     pub pr_number: u64,
     pub head_sha: String,
     pub status: ReviewStatus,
+    #[serde(default)]
+    pub deterministic_gate_status: GateStatus,
+    #[serde(default)]
+    pub round_number: usize,
+    #[serde(default)]
+    pub findings_count: usize,
+    #[serde(default)]
+    pub cross_family: bool,
     pub reviewer_id: Option<String>,
     pub verdict: Option<Verdict>,
     pub message: String,

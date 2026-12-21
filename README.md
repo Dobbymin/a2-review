@@ -6,13 +6,13 @@ When an AI coding agent (`Claude Code`, `Codex`, `Gemini CLI`, `Antigravity`, et
 
 ## Features
 
-- **Model-family cross-verification**: Enforces cross-family review by model family (`claude` / `gpt` / `gemini` / custom), not just CLI binary name. Mixed-model PRs are routed to a 3rd family.
+- **Model-family cross-verification**: Enforces cross-family review by model family (`claude` / `gpt` / `gemini` / custom), not just CLI binary name. Mixed-model PRs require a reviewer from outside the entire implementation family set.
 - **Built-in public CLI adapters + custom adapters**: Supports `claude`, `codex`, `gemini`, `agy`, and user-defined custom CLI command templates in `config.toml`.
 - **Safe by default**:
-  - `diff-only` context mode by default (no file/shell access); opt-in `worktree-readonly` per repo.
+  - `diff-only` context by default (no PR checkout); opt-in `worktree-readonly` per repository. Neither is an OS sandbox. Use only trusted reviewer adapters.
   - Fork/cross-repository PRs blocked by default.
   - GitHub tokens (`GITHUB_TOKEN`, `GH_TOKEN`) stripped from reviewer subprocesses.
-  - Re-checks PR HEAD SHA right before posting to prevent stale approvals.
+  - Re-checks PR HEAD before posting; worktree mode also re-checks the base commit.
 - **Flexible execution**:
   - One-shot: `a2review review <PR> --dry-run` / `a2review review <PR>`
   - Foreground terminal watch: `a2review watch` (runs only while terminal is open)
@@ -55,12 +55,80 @@ a2review repo remove owner/repo
 ```
 
 Use **Repository management (6)** to edit an existing repo's context. To
-explicitly opt in to local checkout context when adding a repo, pass
+explicitly opt in to a pinned diff from local Git objects when adding a repo, pass
 `--context-mode worktree-readonly --local-path "/absolute/path/to/checkout"`.
 Repository edits preserve unrelated TOML, including comments. Use
 `--config PATH` to work with an alternative configuration. Authentication is
 owned by `gh`, independent of that file; A2Review doesn't request, store or
 display a GitHub token.
+
+### Review policy and deterministic checks
+
+Set global review options before any TOML table:
+
+```toml
+strip_author_metadata = true
+max_rereviews_per_pr = 2
+# Optional directed allowlist (omitted = all different-family pairs):
+# allowed_reviewer_pairs = [{ implementer = "claude", reviewer = "gpt" }]
+```
+
+A reviewer must be allowed for **each** detected implementation family.
+An empty allowlist permits no pairs. Same-family review is never allowed.
+The reviewer does not get the implementation attribution header or PR body.
+The default blinding limits author metadata, but titles, branch names, paths
+and diffs can still reveal identities. The final GitHub review comment retains
+the implementation header for `verify`.
+
+Opt a repository into the built-in whitespace check:
+
+```toml
+[[repos]]
+repo = "owner/repo"
+local_path = "/absolute/path/to/trusted/full-checkout"
+context_mode = "worktree-readonly"
+allow_fork_prs = false
+deterministic_checks = ["diff-whitespace"]
+```
+
+All `worktree-readonly` reviews require a confirmed same-repository PR and a
+trusted standalone full SHA-1 clone with matching GitHub `origin`. Linked
+worktrees, shallow/partial clones and alternate object stores are unsupported.
+Sync the exact PR base and head separately; A2Review does not fetch them.
+It reads the pinned diff in a private no-checkout worktree and never runs PR
+code or loads PR tool configuration. The trusted reviewer adapter runs from
+an empty directory, not an OS sandbox. Custom adapter placeholders are
+expanded once. Pass any substituted input as a distinct argument or a prompt
+file; do not interpolate it into a shell script. Live bounded reviewer capture is
+supported on macOS and Linux; worktree mode also requires system Git.
+
+Checks do not run shell commands and cannot be combined with `diff-only` or
+`allow_fork_prs = true`. Use diff-only for opted-in fork reviews. The gate is
+`SKIPPED` when checks are unconfigured or in a dry run. Missing prerequisites
+still block live worktree review. A successful empty comparison skips both
+the check and the model. To re-evaluate the same commit after fixing
+a failed prerequisite, increment `policy_version`. This does not reset the
+round limit or resend an attention notice for the same SHA.
+
+The initial review plus `max_rereviews_per_pr` rereviews are allowed
+(`max_review_rounds` is also accepted). A failed check stops the reviewer.
+Exceeding the round limit requires a human decision. These outcomes are logged,
+stored and announced at most once per SHA, separately from review verdicts.
+If GitHub does not confirm a comment attempt, inspect the PR manually: an
+ambiguous POST is not automatically repeated. Neither notice satisfies
+`verify`. Configured worktree review decisions and receipts also bind the
+pinned base commit. An earlier base is not evidence for the current comparison.
+A completed blocker can be cleared by a valid independent receipt created
+strictly after the local blocker and any authenticated (own-account) notice.
+GitHub must identify its author as an owner, member, or collaborator, and the
+author must be different from the PR author.
+A running review or a missing timestamp cannot establish that ordering.
+Legacy diff-only verification checks format, family, verdict and HEAD, not
+comment author identity. Headers are not identity attestations; enforce
+trusted reviewer identity through repository policy.
+
+`review --json`, `watch --once --json` and `status --json` include gate outcome,
+review round and findings count.
 
 ### Run modes
 
@@ -105,9 +173,7 @@ In the macOS/Linux interactive dashboard, Ctrl+C stops foreground work or detach
 background log stream; **detaching does not stop the daemon**. A hangup or
 termination signal closes the application and its foreground subprocesses,
 not the installed daemon. Choose
-**Daemon Stop (5)** to stop and unregister it. Interrupting an in-progress
-worktree review can leave its detached checkout in the cache until the next
-review of that PR. A comment already delivered to GitHub is not undone. On other platforms,
+**Daemon Stop (5)** to stop and unregister it. A comment already delivered to GitHub is not undone. On other platforms,
 foreground commands retain their standard console interrupt behavior.
 
 ## License
