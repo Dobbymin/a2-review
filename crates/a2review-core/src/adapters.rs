@@ -161,6 +161,26 @@ impl AdapterCommand {
     }
 }
 
+/// Arguments for an `agy` review. Every tool kind is denied for this run via
+/// `--settings`; deny rules win over allow rules and over the session mode.
+/// `--mode plan` is not used: it has no effect together with
+/// `--disable-slash-commands` and has been seen writing files in print mode.
+pub(crate) fn agy_review_args(profile: &ReviewerProfile, prompt: &str) -> Vec<String> {
+    vec![
+        "--sandbox".into(),
+        "--model".into(),
+        profile.model.clone(),
+        "--disable-slash-commands".into(),
+        "--output-format".into(),
+        "text".into(),
+        "--print-timeout".into(),
+        format!("{}s", profile.timeout_secs),
+        "--settings".into(),
+        crate::agy_isolation::lockdown_settings(),
+        format!("--print={prompt}"),
+    ]
+}
+
 fn build_adapter_command(
     profile: &ReviewerProfile,
     prompt: &str,
@@ -171,19 +191,7 @@ fn build_adapter_command(
     match profile.adapter {
         AdapterKind::Agy => Ok(AdapterCommand::argv(
             profile.bin.clone().unwrap_or_else(|| "agy".into()),
-            vec![
-                "--sandbox".into(),
-                "--model".into(),
-                profile.model.clone(),
-                "--mode".into(),
-                "plan".into(),
-                "--disable-slash-commands".into(),
-                "--output-format".into(),
-                "text".into(),
-                "--print-timeout".into(),
-                format!("{}s", profile.timeout_secs),
-                format!("--print={prompt}"),
-            ],
+            agy_review_args(profile, prompt),
         )),
         AdapterKind::Gemini => Ok(AdapterCommand::argv(
             profile.bin.clone().unwrap_or_else(|| "gemini".into()),
@@ -261,17 +269,28 @@ fn build_adapter_command(
     }
 }
 
-pub fn check_adapter_isolation(profile: &ReviewerProfile) -> std::result::Result<(), &'static str> {
+/// `agy` is allowed only after `agy_isolation::verify` watched this exact
+/// binary obey the review's deny rules; the other adapters pass.
+pub fn check_adapter_isolation(
+    profile: &ReviewerProfile,
+    state_dir: &Path,
+) -> std::result::Result<(), &'static str> {
     match profile.adapter {
-        AdapterKind::Agy => Err("AGY cannot verify tool-blocked read-only isolation"),
+        AdapterKind::Agy if crate::agy_isolation::is_verified(profile, state_dir) => Ok(()),
+        AdapterKind::Agy => Err(crate::agy_isolation::UNVERIFIED_REASON),
         AdapterKind::Gemini | AdapterKind::Claude | AdapterKind::Codex | AdapterKind::Custom => {
             Ok(())
         }
     }
 }
 
-pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
-    if let Err(reason) = check_adapter_isolation(profile) {
+pub fn run_reviewer(
+    profile: &ReviewerProfile,
+    prompt: &str,
+    work_dir: &Path,
+    state_dir: &Path,
+) -> AdapterOutput {
+    if let Err(reason) = check_adapter_isolation(profile, state_dir) {
         return AdapterOutput {
             ok: false,
             status: ReviewStatus::Skipped,
@@ -707,7 +726,11 @@ printf '%70000s' ' '"#,
         let dir = tempfile::tempdir().unwrap();
         let sentinel = dir.path().join("ran");
         let bin = dir.path().join("mock-agy");
-        let script = format!("#!/bin/sh\ntouch '{}'\necho ok\n", sentinel.display());
+        // `--version` only identifies the binary; a review run must never start.
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.5.31'; exit 0; fi\ntouch '{}'\necho ok\n",
+            sentinel.display()
+        );
         fs::write(&bin, script).unwrap();
         let mut perms = fs::metadata(&bin).unwrap().permissions();
         perms.set_mode(0o755);
@@ -723,7 +746,7 @@ printf '%70000s' ' '"#,
             timeout_secs: 10,
             enabled: true,
         };
-        let out = run_reviewer(&profile, "Review this PR", dir.path());
+        let out = run_reviewer(&profile, "Review this PR", dir.path(), dir.path());
         assert!(!out.ok);
         assert_eq!(out.status, ReviewStatus::Skipped);
         assert_eq!(
@@ -734,7 +757,7 @@ printf '%70000s' ' '"#,
     }
 
     #[test]
-    fn agy_places_model_before_attached_print_prompt() {
+    fn agy_denies_every_tool_and_places_model_before_attached_print_prompt() {
         let profile = ReviewerProfile {
             id: "agy-gemini".into(),
             adapter: AdapterKind::Agy,
@@ -757,8 +780,14 @@ printf '%70000s' ' '"#,
         assert_eq!(args[0], "--sandbox");
         assert_eq!(args[1], "--model");
         assert_eq!(args[2], "gemini-4-neon-medium");
-        assert_eq!(args[3], "--mode");
-        assert_eq!(args[4], "plan");
+        assert!(!args.iter().any(|a| a == "--mode" || a == "plan"));
+        let settings = args.iter().position(|a| a == "--settings").unwrap();
+        assert_eq!(
+            args[settings + 1],
+            crate::agy_isolation::lockdown_settings()
+        );
+        assert!(args[settings + 1].contains("write_file(*)"));
+        assert!(args[settings + 1].contains("command(*)"));
         assert_eq!(args.last().unwrap(), "--print=Review this PR");
     }
 
@@ -779,7 +808,7 @@ printf '%70000s' ' '"#,
             timeout_secs: 10,
             enabled: true,
         };
-        let out = run_reviewer(&profile, "hello", dir.path());
+        let out = run_reviewer(&profile, "hello", dir.path(), dir.path());
         assert!(!out.ok);
         let diag = out.diagnostic.unwrap();
         assert!(!out.error.contains("SYNTHETIC_PRIVATE_CODE_MARKER_98765"));
@@ -896,6 +925,7 @@ printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$
             &profile(AdapterKind::Codex, Some(bin)),
             &prompt,
             work.path(),
+            work.path(),
         );
         assert!(out.ok, "{} {:?}", out.error, out.diagnostic);
         let verdict = crate::detect::parse_review_verdict(&out.text).unwrap();
@@ -915,7 +945,12 @@ printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$
             "codex",
             &format!("#!/bin/sh\nprintf '%s' '{verdict}'\nexit 0\n"),
         );
-        let out = run_reviewer(&profile(AdapterKind::Codex, Some(bin)), "x", dir.path());
+        let out = run_reviewer(
+            &profile(AdapterKind::Codex, Some(bin)),
+            "x",
+            dir.path(),
+            dir.path(),
+        );
         assert!(!out.ok);
         assert!(
             out.error.contains("Reviewer returned empty output"),
@@ -947,7 +982,12 @@ printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$
             ),
         ] {
             let bin = script(dir.path(), "cli", &format!("#!/bin/sh\n{body}\n"));
-            let out = run_reviewer(&profile(AdapterKind::Codex, Some(bin)), "x", dir.path());
+            let out = run_reviewer(
+                &profile(AdapterKind::Codex, Some(bin)),
+                "x",
+                dir.path(),
+                dir.path(),
+            );
             let diag = out.diagnostic.unwrap();
             if label.is_empty() {
                 assert!(!diag.contains("hint="), "{diag}");
@@ -978,7 +1018,7 @@ printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$
             timeout_secs: 10,
             enabled: true,
         };
-        let out = run_reviewer(&profile, "hello prompt", &dir);
+        let out = run_reviewer(&profile, "hello prompt", &dir, &dir);
         assert!(out.ok, "unexpected error: {}", out.error);
         assert!(out.text.contains("Verdict: PASS"));
         assert!(out.text.contains("model=mock-1"));

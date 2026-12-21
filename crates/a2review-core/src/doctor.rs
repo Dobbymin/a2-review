@@ -1,5 +1,5 @@
 use crate::adapters::{check_adapter_isolation, run_bounded, run_reviewer};
-use crate::config::{Config, ReviewerProfile};
+use crate::config::{AdapterKind, Config, ReviewerProfile};
 use crate::daemon::daemon_status;
 use crate::github::{AuthStatus, GhClient};
 use crate::store::ProcessLock;
@@ -51,13 +51,14 @@ fn safe_version_token(raw: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn check_reviewer(profile: &ReviewerProfile, smoke: bool) -> DoctorCheck {
-    check_reviewer_with_timeout(profile, smoke, VERSION_CHECK_TIMEOUT)
+fn check_reviewer(profile: &ReviewerProfile, smoke: bool, state_dir: &Path) -> DoctorCheck {
+    check_reviewer_with_timeout(profile, smoke, state_dir, VERSION_CHECK_TIMEOUT)
 }
 
 fn check_reviewer_with_timeout(
     profile: &ReviewerProfile,
     smoke: bool,
+    state_dir: &Path,
     version_timeout: Duration,
 ) -> DoctorCheck {
     let bin = profile
@@ -92,12 +93,28 @@ fn check_reviewer_with_timeout(
         }
     };
 
-    if let Err(reason) = check_adapter_isolation(profile) {
-        return DoctorCheck {
-            name: format!("reviewer:{}", profile.id),
-            status: CheckSeverity::Warn,
-            detail: format!("{version_detail}; {reason} (skipped during review)"),
-        };
+    let mut version_detail = version_detail;
+    if let Err(reason) = check_adapter_isolation(profile, state_dir) {
+        // Only `--smoke` may run the AGY isolation check: it invokes the model.
+        if !(smoke && profile.adapter == AdapterKind::Agy) {
+            return DoctorCheck {
+                name: format!("reviewer:{}", profile.id),
+                status: CheckSeverity::Warn,
+                detail: format!("{version_detail}; {reason} (skipped during review)"),
+            };
+        }
+        match crate::agy_isolation::verify(profile, state_dir) {
+            Ok(note) => version_detail = format!("{version_detail}; {note}"),
+            Err(why) => {
+                return DoctorCheck {
+                    name: format!("reviewer:{}", profile.id),
+                    status: CheckSeverity::Warn,
+                    detail: format!(
+                        "{version_detail}; isolation check failed: {why} (skipped during review)"
+                    ),
+                };
+            }
+        }
     }
 
     if !smoke {
@@ -123,7 +140,12 @@ fn check_reviewer_with_timeout(
             };
         }
     };
-    let out = run_reviewer(&smoke_profile, "Reply with exactly: OK", tmp.path());
+    let out = run_reviewer(
+        &smoke_profile,
+        "Reply with exactly: OK",
+        tmp.path(),
+        state_dir,
+    );
     if out.ok {
         DoctorCheck {
             name: format!("reviewer:{}", profile.id),
@@ -207,7 +229,7 @@ pub fn run_doctor(config_path: &Path, smoke: bool) -> DoctorReport {
         });
     } else {
         for profile in enabled {
-            checks.push(check_reviewer(profile, smoke));
+            checks.push(check_reviewer(profile, smoke, &cfg.state_dir));
         }
     }
 
@@ -299,8 +321,12 @@ mod tests {
     fn version_check_times_out_for_stalled_cli() {
         let dir = tempfile::tempdir().unwrap();
         let bin = write_script(dir.path(), "slow-cli", "#!/bin/sh\nsleep 10\n");
-        let check =
-            check_reviewer_with_timeout(&mock_profile(&bin), false, Duration::from_millis(300));
+        let check = check_reviewer_with_timeout(
+            &mock_profile(&bin),
+            false,
+            dir.path(),
+            Duration::from_millis(300),
+        );
         assert_eq!(check.status, CheckSeverity::Fail);
         assert!(check.detail.contains("timed out"), "{}", check.detail);
     }
@@ -309,8 +335,70 @@ mod tests {
     fn version_check_rejects_oversized_output() {
         let dir = tempfile::tempdir().unwrap();
         let bin = write_script(dir.path(), "loud-cli", "#!/bin/sh\nprintf '%70000s' ' '\n");
-        let check = check_reviewer_with_timeout(&mock_profile(&bin), false, Duration::from_secs(5));
+        let check = check_reviewer_with_timeout(
+            &mock_profile(&bin),
+            false,
+            dir.path(),
+            Duration::from_secs(5),
+        );
         assert_eq!(check.status, CheckSeverity::Fail);
         assert!(check.detail.contains("output limit"), "{}", check.detail);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn smoke_verifies_agy_isolation_before_use() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let agy = crate::agy_isolation::tests::write_script(
+            bin_dir.path(),
+            &crate::agy_isolation::tests::fake_agy("obey"),
+        );
+        let mut profile = mock_profile(&agy);
+        profile.adapter = AdapterKind::Agy;
+        profile.family = ModelFamily::Gemini;
+        profile.timeout_secs = 30;
+
+        let plain =
+            check_reviewer_with_timeout(&profile, false, state.path(), VERSION_CHECK_TIMEOUT);
+        assert_eq!(plain.status, CheckSeverity::Warn);
+        assert!(plain.detail.contains("doctor --smoke"), "{}", plain.detail);
+
+        let smoke =
+            check_reviewer_with_timeout(&profile, true, state.path(), VERSION_CHECK_TIMEOUT);
+        assert_eq!(smoke.status, CheckSeverity::Ok, "{}", smoke.detail);
+        assert!(
+            smoke.detail.contains("isolation verified"),
+            "{}",
+            smoke.detail
+        );
+
+        let again =
+            check_reviewer_with_timeout(&profile, false, state.path(), VERSION_CHECK_TIMEOUT);
+        assert_eq!(again.status, CheckSeverity::Ok, "{}", again.detail);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn smoke_keeps_agy_blocked_when_deny_rules_are_ignored() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let agy = crate::agy_isolation::tests::write_script(
+            bin_dir.path(),
+            &crate::agy_isolation::tests::fake_agy("ignore"),
+        );
+        let mut profile = mock_profile(&agy);
+        profile.adapter = AdapterKind::Agy;
+        profile.family = ModelFamily::Gemini;
+        profile.timeout_secs = 30;
+        let smoke =
+            check_reviewer_with_timeout(&profile, true, state.path(), VERSION_CHECK_TIMEOUT);
+        assert_eq!(smoke.status, CheckSeverity::Warn);
+        assert!(
+            smoke.detail.contains("isolation check failed"),
+            "{}",
+            smoke.detail
+        );
+        assert!(!crate::agy_isolation::is_verified(&profile, state.path()));
     }
 }
