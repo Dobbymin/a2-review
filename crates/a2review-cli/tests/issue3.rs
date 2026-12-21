@@ -414,6 +414,8 @@ struct Terminal {
 
 impl Terminal {
     fn start(mut cmd: Command) -> Self {
+        // These scenarios exercise the original line-oriented interactive menu.
+        cmd.arg("--plain");
         let mut master = -1;
         let mut slave = -1;
         let mut window = libc::winsize {

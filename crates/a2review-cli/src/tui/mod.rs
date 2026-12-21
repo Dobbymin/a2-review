@@ -1,0 +1,404 @@
+//! Full-screen UI; the old line menu and all explicit subcommands stay independent.
+mod foreground;
+mod probe;
+pub(crate) use probe::Probe;
+use probe::{After, Pending};
+mod state;
+#[cfg(all(test, unix))]
+mod terminal_tests;
+mod widgets;
+
+use crate::{
+    menu, repos,
+    stream::{Capture, CaptureKind, ShutdownSignals, shutdown_requested},
+};
+use a2review_core::{
+    config::{Config, set_repo_enabled},
+    daemon::{daemon_is_active, daemon_status, install_daemon, uninstall_daemon},
+    github::AuthStatus,
+    store::StateStore,
+};
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use state::{Action, ActiveTab, State};
+use std::{
+    io::{self, IsTerminal, Stdout},
+    panic,
+    path::Path,
+    process::{Command, ExitCode},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+pub(crate) fn interactive() -> bool {
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+}
+
+static SCREEN_OWNED: AtomicBool = AtomicBool::new(false);
+
+fn restore_screen() -> io::Result<()> {
+    if !SCREEN_OWNED.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    // Attempt every restoration even if the tty hung up partway through.
+    let raw = terminal::disable_raw_mode();
+    let mouse = execute!(io::stdout(), DisableMouseCapture);
+    let alt = execute!(io::stdout(), LeaveAlternateScreen);
+    let cursor = execute!(io::stdout(), Show);
+    raw.and(mouse).and(alt).and(cursor)
+}
+
+fn install_panic_hook() {
+    let original_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let _ = restore_screen();
+        original_hook(info);
+    }));
+}
+
+struct Screen(Option<Terminal<CrosstermBackend<Stdout>>>);
+impl Screen {
+    fn enter(&mut self, mouse: bool) -> io::Result<()> {
+        SCREEN_OWNED.store(true, Ordering::SeqCst);
+        terminal::enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        if mouse {
+            execute!(io::stdout(), EnableMouseCapture)?;
+        }
+        let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        term.clear()?;
+        self.0 = Some(term);
+        Ok(())
+    }
+    fn leave(&mut self) -> io::Result<()> {
+        drop(self.0.take());
+        restore_screen()
+    }
+    fn suspend_tui(&mut self, path: &Path, action: Dialog, mouse: bool) -> Result<(), String> {
+        self.leave().map_err(err)?;
+        let mut cmd = Command::new(std::env::current_exe().map_err(err)?);
+        cmd.arg("--config")
+            .arg(path)
+            .arg("tui-dialog")
+            .arg(match action {
+                Dialog::Onboard => "onboard",
+                Dialog::Repos => "repos",
+                Dialog::Auth => "auth",
+            });
+        let outcome = foreground::run(cmd);
+        // An abruptly killed dialog may not have restored the cursor.
+        execute!(io::stdout(), Show).map_err(err)?;
+        if !shutdown_requested() {
+            self.enter(mouse).map_err(err)?;
+        }
+        match outcome {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("대화 작업이 완료되지 않았습니다 ({status}).")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = self.leave();
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum Dialog {
+    Onboard,
+    Repos,
+    Auth,
+}
+
+pub(crate) fn dialog(path: &Path, action: Dialog) -> Result<(), String> {
+    let config = Config::load_optional(path).map_err(err)?;
+    let gh = menu::gh_for(config.as_ref());
+    match action {
+        Dialog::Repos if config.is_some() => return repos::manage(path),
+        Dialog::Repos => return repos::add_interactively(path, &gh),
+        Dialog::Auth => {
+            let auth = gh.auth_status().map_err(err)?;
+            if !menu::auth_menu(&gh, Some(&auth))? {
+                return Ok(());
+            }
+        }
+        Dialog::Onboard => {
+            if matches!(gh.auth_status().map_err(err)?, AuthStatus::LoggedOut)
+                && !menu::offer_login(&gh)?
+            {
+                return Ok(());
+            }
+        }
+    }
+    if config.is_none() && matches!(gh.auth_status().map_err(err)?, AuthStatus::LoggedIn(_)) {
+        println!("첫 설정: 연결할 저장소를 선택하세요.");
+        repos::add_interactively(path, &gh)?;
+    }
+    Ok(())
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+struct Dashboard<'a> {
+    path: &'a Path,
+    state: State,
+    capture: Option<Capture>,
+    pending: Option<Pending>,
+    onboard: bool,
+}
+
+impl Dashboard<'_> {
+    fn message(&mut self, msg: &str) {
+        self.state.status = state::clean(msg);
+        self.state.push_line(msg);
+    }
+    fn repos(&mut self, cfg: Option<&Config>) {
+        self.state.repos = cfg
+            .into_iter()
+            .flat_map(|c| &c.repos)
+            .map(|r| (r.repo.clone(), r.enabled))
+            .collect();
+    }
+    fn refresh(&mut self, history: bool) -> Result<(), String> {
+        let cfg = Config::load_optional(self.path).map_err(err)?;
+        self.repos(cfg.as_ref());
+        self.pending = Some(Pending::start(
+            self.path,
+            Probe::Inspect,
+            After::Inspect(history),
+        )?);
+        if history && let Some(cfg) = &cfg {
+            match StateStore::load(&cfg.state_dir) {
+                Ok(store) => {
+                    let mut recent: Vec<_> = store.data.records.values().collect();
+                    recent.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+                    recent.truncate(50);
+                    for rec in recent.into_iter().rev() {
+                        self.state.push_line(&format!(
+                            "{}#{} [{:?}] {} · {}",
+                            rec.repo,
+                            rec.pr_number,
+                            rec.status,
+                            rec.reviewer_id,
+                            rec.updated_at.format("%Y-%m-%d %H:%M")
+                        ));
+                    }
+                }
+                Err(e) => self.message(&format!("리뷰 이력: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_probe(&mut self) -> bool {
+        let Some(done) = self.pending.as_mut().and_then(Pending::poll) else {
+            return false;
+        };
+        let after = self
+            .pending
+            .take()
+            .expect("observed a pending result")
+            .after;
+        let result = done.and_then(|value| {
+            match after {
+                After::Inspect(first) => {
+                    let (account, daemon, offer): (String, String, bool) =
+                        serde_json::from_value(value).map_err(err)?;
+                    self.state.account = account;
+                    self.state.daemon = daemon;
+                    self.onboard = first && offer;
+                }
+                After::Start(kind) => {
+                    let daemon = matches!(kind, CaptureKind::Logs);
+                    if let Some(message) = value.as_str() {
+                        self.message(message);
+                    }
+                    self.capture = Some(Capture::start(self.path, kind)?);
+                    if daemon {
+                        self.refresh(false)?;
+                    }
+                }
+                After::StopDaemon => {
+                    if let Some(message) = value.as_str() {
+                        self.message(message);
+                    }
+                    self.refresh(false)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.message(&error);
+        }
+        true
+    }
+    fn poll(&mut self) -> bool {
+        let Some(capture) = &mut self.capture else {
+            return false;
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = capture.poll(&mut stdout, &mut stderr);
+        let changed = !stdout.is_empty() || !stderr.is_empty() || !matches!(result, Ok(false));
+        for line in stdout.into_iter().chain(stderr) {
+            self.state.push_line(&line);
+        }
+        match result {
+            Ok(false) => {}
+            done => {
+                self.capture = None;
+                match done {
+                    Ok(_) => self.message("스트림이 종료되었습니다."),
+                    Err(e) => self.message(&e),
+                }
+            }
+        }
+        changed
+    }
+    fn toggle(&mut self) -> Result<(), String> {
+        if let Some((slug, enabled)) = self.state.repos.get(self.state.repo_index) {
+            set_repo_enabled(self.path, slug, !enabled).map_err(err)?;
+            let cfg = Config::load_optional(self.path).map_err(err)?;
+            self.repos(cfg.as_ref());
+        }
+        Ok(())
+    }
+    fn menu(&mut self, screen: &mut Screen) -> Result<(), String> {
+        if self.capture.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
+        {
+            return Err("실행 중입니다. 다른 작업을 시작하려면 Esc/s로 먼저 중단하세요.".into());
+        }
+        // Explicit actions supersede the read-only background summary.
+        self.pending = None;
+        self.onboard = false;
+        let i = self.state.menu_index;
+        if i == 5 || i == 6 {
+            let res = screen.suspend_tui(
+                self.path,
+                if i == 5 { Dialog::Repos } else { Dialog::Auth },
+                self.state.mouse,
+            );
+            if !shutdown_requested() {
+                self.refresh(false)?;
+            }
+            return res;
+        }
+        let (probe, after) = match i {
+            0 => (Probe::Review, After::Start(CaptureKind::Watch)),
+            1 => (Probe::EnsureDaemon, After::Start(CaptureKind::Logs)),
+            2 => (Probe::Review, After::Start(CaptureKind::Once)),
+            3 => (Probe::Review, After::Start(CaptureKind::DryRun)),
+            4 => (Probe::StopDaemon, After::StopDaemon),
+            _ => return Ok(()),
+        };
+        self.pending = Some(Pending::start(self.path, probe, after)?);
+        self.state.tab = ActiveTab::Stream;
+        self.message(state::MENU[i]);
+        Ok(())
+    }
+}
+
+pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
+    // Signals re-raise on drop, *after* the child and terminal scopes have ended.
+    let _signals = ShutdownSignals::install_tui().map_err(err)?;
+    install_panic_hook();
+    let mut screen = Screen(None);
+    let mut app = Dashboard {
+        path,
+        state: State::default(),
+        capture: None,
+        pending: None,
+        onboard: false,
+    };
+    let color = std::env::var_os("NO_COLOR").is_none();
+    app.refresh(true)?;
+    if shutdown_requested() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    screen.enter(app.state.mouse).map_err(err)?;
+    let mut draw = true;
+    while !shutdown_requested() {
+        draw |= app.poll_probe();
+        draw |= app.poll();
+        if draw {
+            let terminal = screen.0.as_mut().ok_or("대시보드 복구 실패")?;
+            terminal
+                .draw(|f| widgets::layout::render(f, &mut app.state, color))
+                .map_err(err)?;
+            draw = false;
+        }
+        if std::mem::take(&mut app.onboard) {
+            let result = screen.suspend_tui(path, Dialog::Onboard, app.state.mouse);
+            if shutdown_requested() {
+                break;
+            }
+            if let Err(e) = result {
+                app.message(&e);
+            }
+            app.refresh(false)?;
+            draw = true;
+            continue;
+        }
+        match event::poll(Duration::from_millis(40)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+        let input = match event::read() {
+            Ok(input) => input,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let action = match input {
+            Event::Key(key) => app.state.key(key),
+            Event::Mouse(mouse) => app.state.click(mouse),
+            Event::Resize(_, _) => Action::None,
+            _ => continue,
+        };
+        draw = true;
+        match action {
+            Action::Quit => break,
+            Action::Stop => {
+                let running = app.capture.take().is_some();
+                if app.pending.take().is_some() || running {
+                    app.message("스트림을 중단했습니다.");
+                }
+            }
+            Action::ToggleMouse if app.state.mouse => {
+                execute!(io::stdout(), EnableMouseCapture).map_err(err)?
+            }
+            Action::ToggleMouse => execute!(io::stdout(), DisableMouseCapture).map_err(err)?,
+            Action::Activate => {
+                let result = match app.state.tab {
+                    ActiveTab::Repos => app.toggle(),
+                    ActiveTab::Menu => app.menu(&mut screen),
+                    ActiveTab::Stream => Ok(()),
+                };
+                if let Err(e) = result {
+                    app.message(&e);
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(app);
+    screen.leave().map_err(err)?;
+    Ok(ExitCode::SUCCESS)
+}
