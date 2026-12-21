@@ -30,13 +30,18 @@ pub(super) enum ActiveTab {
 
 impl ActiveTab {
     pub(super) const ALL: [Self; 4] = [Self::Repos, Self::Stream, Self::Menu, Self::Logs];
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
     fn next(self) -> Self {
-        match self {
-            Self::Repos => Self::Stream,
-            Self::Stream => Self::Menu,
-            Self::Menu => Self::Logs,
-            Self::Logs => Self::Repos,
-        }
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+    fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+    /// Panes that scroll text rather than select an item.
+    pub(super) fn scrolls(self) -> bool {
+        matches!(self, Self::Stream | Self::Logs)
     }
 }
 
@@ -60,6 +65,7 @@ pub(super) struct HitAreas {
 
 pub(super) struct State {
     pub tab: ActiveTab,
+    pub show_help: bool,
     pub repos: Vec<(String, bool)>,
     pub account: String,
     pub daemon: String,
@@ -75,13 +81,19 @@ pub(super) struct State {
     pub logs_errors_only: bool,
     pub list_offset: usize,
     pub status: String,
-    follow_tail: bool,
+    pub(super) follow_tail: bool,
+    /// Rendered (wrapped) row counts and the visible height, from the last draw.
+    pub(super) stream_rows: usize,
+    pub(super) log_rows: usize,
+    pub(super) viewport: usize,
+    pub(super) list_viewport: usize,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             tab: ActiveTab::Repos,
+            show_help: false,
             repos: Vec::new(),
             account: String::from("확인 중"),
             daemon: String::from("확인 중"),
@@ -98,6 +110,10 @@ impl Default for State {
             list_offset: 0,
             status: String::new(),
             follow_tail: true,
+            stream_rows: 0,
+            log_rows: 0,
+            viewport: 0,
+            list_viewport: 0,
         }
     }
 }
@@ -119,18 +135,18 @@ impl State {
     pub fn push_line(&mut self, text: &str) {
         if self.lines.len() == MAX_LINES {
             self.lines.pop_front();
+            self.stream_rows = self.stream_rows.saturating_sub(1);
             if !self.follow_tail {
                 self.scroll = self.scroll.saturating_sub(1);
             }
         }
         self.lines.push_back(clean(text));
+        self.stream_rows += 1;
         self.clamp_scroll();
     }
 
     fn max_scroll(&self) -> usize {
-        self.lines
-            .len()
-            .saturating_sub(usize::from(self.hits.stream.height.saturating_sub(2)))
+        self.stream_rows.saturating_sub(self.viewport)
     }
 
     pub(super) fn clamp_scroll(&mut self) {
@@ -142,21 +158,19 @@ impl State {
     }
 
     fn max_log_scroll(&self) -> usize {
-        self.log_entries
-            .len()
-            .saturating_sub(usize::from(self.hits.stream.height.saturating_sub(2)))
+        self.log_rows.saturating_sub(self.viewport)
     }
 
-    fn scroll_logs_by(&mut self, delta: isize) {
-        self.log_scroll = self
-            .log_scroll
-            .saturating_add_signed(delta)
-            .min(self.max_log_scroll());
+    pub(super) fn clamp_log_scroll(&mut self) {
+        self.log_scroll = self.log_scroll.min(self.max_log_scroll());
     }
 
     fn scroll_by(&mut self, delta: isize) {
         if self.tab == ActiveTab::Logs {
-            self.scroll_logs_by(delta);
+            self.log_scroll = self
+                .log_scroll
+                .saturating_add_signed(delta)
+                .min(self.max_log_scroll());
             return;
         }
         self.scroll = self
@@ -164,6 +178,15 @@ impl State {
             .saturating_add_signed(delta)
             .min(self.max_scroll());
         self.follow_tail = self.scroll == self.max_scroll();
+    }
+
+    fn scroll_to(&mut self, end: bool) {
+        if self.tab == ActiveTab::Logs {
+            self.log_scroll = if end { self.max_log_scroll() } else { 0 };
+        } else {
+            self.scroll = if end { self.max_scroll() } else { 0 };
+            self.follow_tail = end;
+        }
     }
 
     pub(super) fn list_selection(&mut self) -> (&mut usize, usize) {
@@ -181,14 +204,48 @@ impl State {
             .min(len.saturating_sub(1));
     }
 
+    fn list_to(&mut self, end: bool) {
+        let (selected, len) = self.list_selection();
+        *selected = if end { len.saturating_sub(1) } else { 0 };
+    }
+
+    /// Move within the focused pane: select in a list, scroll in a text pane.
+    fn move_by(&mut self, rows: isize) {
+        if self.tab.scrolls() {
+            self.scroll_by(rows);
+        } else {
+            self.list_move(rows);
+        }
+    }
+
+    fn page(&self) -> isize {
+        let rows = if self.tab.scrolls() {
+            self.viewport
+        } else {
+            self.list_viewport
+        };
+        rows.saturating_sub(1).max(1) as isize
+    }
+
+    fn switch_tab(&mut self, tab: ActiveTab) -> Action {
+        self.tab = tab;
+        if tab == ActiveTab::Logs {
+            Action::ReloadLogs
+        } else {
+            Action::None
+        }
+    }
+
     pub fn key(&mut self, event: KeyEvent) -> Action {
         if event.kind == KeyEventKind::Release {
             return Action::None;
         }
+        let press = event.kind == KeyEventKind::Press;
         if event.modifiers.contains(KeyModifiers::CONTROL) {
+            let half = (self.page() / 2).max(1);
             match event.code {
-                KeyCode::Char('d') => self.scroll_by(12),
-                KeyCode::Char('u') => self.scroll_by(-12),
+                KeyCode::Char('d') => self.move_by(half),
+                KeyCode::Char('u') => self.move_by(-half),
                 KeyCode::Char('c') => return Action::Stop,
                 _ => {}
             }
@@ -200,62 +257,46 @@ impl State {
         {
             return Action::None;
         }
+        if self.show_help {
+            // The help box is modal: any key closes it, q still quits.
+            if press {
+                self.show_help = false;
+            }
+            return if event.code == KeyCode::Char('q') {
+                Action::Quit
+            } else {
+                Action::None
+            };
+        }
         match event.code {
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Tab => self.tab = self.tab.next(),
-            KeyCode::Char('1') => self.tab = ActiveTab::Repos,
-            KeyCode::Char('2') => self.tab = ActiveTab::Stream,
-            KeyCode::Char('3') => self.tab = ActiveTab::Menu,
-            KeyCode::Char('4') => {
-                self.tab = ActiveTab::Logs;
-                return Action::ReloadLogs;
+            KeyCode::Char('?') if press => self.show_help = true,
+            KeyCode::Right | KeyCode::Tab => return self.switch_tab(self.tab.next()),
+            KeyCode::Left | KeyCode::BackTab => return self.switch_tab(self.tab.prev()),
+            KeyCode::Char(c @ '1'..='4') => {
+                return self.switch_tab(ActiveTab::ALL[usize::from(c as u8 - b'1')]);
             }
-            KeyCode::Char('e')
-                if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press =>
-            {
+            KeyCode::Char('e') if self.tab == ActiveTab::Logs && press => {
                 self.logs_errors_only = !self.logs_errors_only;
                 self.log_scroll = 0;
                 return Action::ReloadLogs;
             }
-            KeyCode::Char('r')
-                if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press =>
-            {
+            KeyCode::Char('r') if self.tab == ActiveTab::Logs && press => {
                 return Action::ReloadLogs;
             }
-            KeyCode::Char('j') | KeyCode::Down
-                if matches!(self.tab, ActiveTab::Stream | ActiveTab::Logs) =>
-            {
-                self.scroll_by(3)
-            }
-            KeyCode::Char('k') | KeyCode::Up
-                if matches!(self.tab, ActiveTab::Stream | ActiveTab::Logs) =>
-            {
-                self.scroll_by(-3)
-            }
-            KeyCode::Char('j') | KeyCode::Down => self.list_move(1),
-            KeyCode::Char('k') | KeyCode::Up => self.list_move(-1),
-            KeyCode::Char('g') if self.tab == ActiveTab::Logs => {
-                self.log_scroll = 0;
-            }
-            KeyCode::Char('G') if self.tab == ActiveTab::Logs => {
-                self.log_scroll = self.max_log_scroll();
-            }
-            KeyCode::Char('g') => {
-                self.scroll = 0;
-                self.follow_tail = false;
-            }
-            KeyCode::Char('G') => {
-                self.scroll = self.max_scroll();
-                self.follow_tail = true;
-            }
-            KeyCode::Enter | KeyCode::Char(' ')
-                if event.kind == KeyEventKind::Press
-                    && !matches!(self.tab, ActiveTab::Stream | ActiveTab::Logs) =>
-            {
+            KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
+            KeyCode::PageDown => self.move_by(self.page()),
+            KeyCode::PageUp => self.move_by(-self.page()),
+            KeyCode::Home | KeyCode::Char('g') if self.tab.scrolls() => self.scroll_to(false),
+            KeyCode::End | KeyCode::Char('G') if self.tab.scrolls() => self.scroll_to(true),
+            KeyCode::Home | KeyCode::Char('g') => self.list_to(false),
+            KeyCode::End | KeyCode::Char('G') => self.list_to(true),
+            KeyCode::Enter | KeyCode::Char(' ') if press && !self.tab.scrolls() => {
                 return Action::Activate;
             }
             KeyCode::Esc | KeyCode::Char('s') => return Action::Stop,
-            KeyCode::Char('m') if event.kind == KeyEventKind::Press => {
+            KeyCode::Char('m') if press => {
                 self.mouse = !self.mouse;
                 return Action::ToggleMouse;
             }
@@ -272,7 +313,7 @@ impl State {
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(i) = self.hits.tabs.iter().position(|area| area.contains(pos)) {
-                    self.tab = ActiveTab::ALL[i];
+                    return self.switch_tab(ActiveTab::ALL[i]);
                 } else if self.hits.list.contains(pos) {
                     if self.tab == ActiveTab::Stream {
                         self.tab = ActiveTab::Repos;
