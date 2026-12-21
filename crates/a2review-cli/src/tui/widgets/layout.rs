@@ -9,8 +9,8 @@ use ratatui::{
 use super::banner;
 use crate::tui::state::{ActiveTab, HitAreas, MENU, State, clean};
 
-const SHORTCUTS: &str = "[Tab/1-3] 탭  [j/k] 이동  [Ctrl-d/u] 반페이지  [g/G] 맨위/끝  [m] 마우스  [Esc/s] 중단  [q] 종료";
-const TAB_LABELS: [&str; 3] = ["1 Repos", "2 Stream", "3 Menu"];
+const SHORTCUTS: &str = "[Tab/1-4] 탭  [j/k] 이동  [Ctrl-d/u] 반페이지  [g/G] 맨위/끝  [m] 마우스  [Esc/s] 중단  [q] 종료";
+const TAB_LABELS: [&str; 4] = ["1 Repos", "2 Stream", "3 Menu", "4 Logs"];
 
 pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bool) {
     let area = frame.area();
@@ -49,7 +49,7 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
     let tabs_inner = tabs_block.inner(tabs);
     frame.render_widget(tabs_block, tabs);
     let mut x = tabs_inner.x;
-    let mut tab_areas = [Rect::default(); 3];
+    let mut tab_areas = [Rect::default(); 4];
     for (i, label) in TAB_LABELS.iter().enumerate() {
         let width = (label.len() as u16 + 3).min(tabs_inner.right().saturating_sub(x));
         let active = ActiveTab::ALL[i] == state.tab;
@@ -66,11 +66,20 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
         );
         x += width;
     }
-    let indicators = format!(
-        "GitHub: {} · Daemon: {}",
-        clean(&state.account),
-        clean(&state.daemon)
-    );
+    let indicators = if state.heartbeat.is_empty() {
+        format!(
+            "GitHub: {} · Daemon: {}",
+            clean(&state.account),
+            clean(&state.daemon)
+        )
+    } else {
+        format!(
+            "GitHub: {} · Daemon: {} · {}",
+            clean(&state.account),
+            clean(&state.daemon),
+            clean(&state.heartbeat)
+        )
+    };
     frame.render_widget(
         Paragraph::new(indicators),
         Rect::new(
@@ -126,21 +135,53 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
         stream,
     };
     state.clamp_scroll();
-    let mut stream_title = String::from("Review Stream");
-    if state.tab == ActiveTab::Stream {
-        stream_title.push_str(" *");
+    if state.tab == ActiveTab::Logs {
+        let mode = if state.logs_errors_only {
+            "Errors"
+        } else {
+            "All"
+        };
+        let title = format!("Event Logs ({mode}) · [e] 필터 [r] 새로고침 *");
+        let max_h = usize::from(stream.height.saturating_sub(2));
+        let max_scroll = state.log_entries.len().saturating_sub(max_h);
+        state.log_scroll = state.log_scroll.min(max_scroll);
+        let visible = if state.log_entries.is_empty() {
+            vec![Line::raw("기록된 이벤트가 없습니다.")]
+        } else {
+            state
+                .log_entries
+                .iter()
+                .skip(state.log_scroll)
+                .take(max_h)
+                .map(|line| Line::raw(line.as_str()))
+                .collect::<Vec<_>>()
+        };
+        frame.render_widget(
+            Paragraph::new(visible).block(Block::bordered().title(title)),
+            stream,
+        );
+    } else {
+        let mut stream_title = String::from("Review Stream");
+        if state.tab == ActiveTab::Stream {
+            stream_title.push_str(" *");
+        }
+        let max_h = usize::from(stream.height.saturating_sub(2));
+        let visible = if state.lines.is_empty() {
+            vec![Line::raw("대기 중 — 리뷰 감지 시에만 진행 내역을 표시합니다.")]
+        } else {
+            state
+                .lines
+                .iter()
+                .skip(state.scroll)
+                .take(max_h)
+                .map(|line| Line::raw(line.as_str()))
+                .collect::<Vec<_>>()
+        };
+        frame.render_widget(
+            Paragraph::new(visible).block(Block::bordered().title(stream_title)),
+            stream,
+        );
     }
-    let visible = state
-        .lines
-        .iter()
-        .skip(state.scroll)
-        .take(usize::from(stream.height.saturating_sub(2)))
-        .map(|line| Line::raw(line.as_str()))
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(visible).block(Block::bordered().title(stream_title)),
-        stream,
-    );
 
     let footer_text = footer_text(&state.status, usize::from(footer.width));
     frame.render_widget(
@@ -152,7 +193,7 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
 fn footer_text(status: &str, width: usize) -> String {
     const HINTS: [&str; 3] = [
         SHORTCUTS,
-        "[Tab/1-3] [j/k] [Ctrl-d/u] [g/G] [m] [Esc/s] [q]",
+        "[Tab/1-4] [j/k] [Ctrl-d/u] [g/G] [m] [Esc/s] [q]",
         "[q] 종료",
     ];
     let status = clean(status);
@@ -198,7 +239,7 @@ mod tests {
         assert!(footer.starts_with("인 증"), "{footer}");
         assert!(footer.contains("[q]"), "{footer}");
         assert_eq!(footer_text(status, 20), status);
-        assert!(footer_text("", 100).starts_with("[Tab/1-3]"));
+        assert!(footer_text("", 100).starts_with("[Tab/1-4]"));
     }
 
     #[test]
@@ -257,6 +298,9 @@ mod tests {
         state.key(press(KeyCode::Tab));
         assert_eq!(state.tab, ActiveTab::Menu);
         state.key(press(KeyCode::Tab));
+        assert_eq!(state.tab, ActiveTab::Logs);
+        state.key(press(KeyCode::Tab));
+        assert_eq!(state.tab, ActiveTab::Repos);
         for _ in 0..20 {
             state.key(press(KeyCode::Down));
         }

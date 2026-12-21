@@ -15,9 +15,12 @@ use crate::{
 use a2review_core::{
     config::{Config, set_repo_enabled},
     daemon::{daemon_is_active, daemon_status, install_daemon, uninstall_daemon},
+    engine::read_heartbeat,
+    events::{EventFilter, read_events},
     github::AuthStatus,
     store::StateStore,
 };
+use chrono::Local;
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
@@ -171,9 +174,52 @@ impl Dashboard<'_> {
             .map(|r| (r.repo.clone(), r.enabled))
             .collect();
     }
+    fn reload_heartbeat_and_logs(&mut self) {
+        let Ok(Some(cfg)) = Config::load_optional(self.path) else {
+            return;
+        };
+        if let Some(hb) = read_heartbeat(&cfg.state_dir) {
+            let ts = hb.updated_at.with_timezone(&Local).format("%H:%M");
+            self.state.heartbeat = format!("확인 {ts} · PR {} · {}", hb.open_prs, hb.status);
+        }
+        if let Ok(entries) = read_events(
+            &cfg.state_dir,
+            &EventFilter {
+                errors_only: self.state.logs_errors_only,
+                repo: None,
+                pr_number: None,
+                limit: 100,
+            },
+        ) {
+            let mut lines = Vec::new();
+            for e in entries {
+                let ts = e.timestamp.with_timezone(&Local).format("%m-%d %H:%M:%S");
+                let target = match (e.repo.as_deref(), e.pr_number) {
+                    (Some(r), Some(n)) => format!(" {r}#{n}"),
+                    (Some(r), None) => format!(" {r}"),
+                    _ => String::new(),
+                };
+                let reason = e
+                    .reason_code
+                    .as_deref()
+                    .map(|c| format!(" [{c}]"))
+                    .unwrap_or_default();
+                lines.push(state::clean(&format!(
+                    "[{ts}] {:?}{reason}{target} — {}",
+                    e.kind, e.message
+                )));
+                if let Some(diag) = e.diagnostic {
+                    lines.push(state::clean(&format!("    diag: {diag}")));
+                }
+            }
+            self.state.log_entries = lines;
+        }
+    }
+
     fn refresh(&mut self, history: bool) -> Result<(), String> {
         let cfg = Config::load_optional(self.path).map_err(err)?;
         self.repos(cfg.as_ref());
+        self.reload_heartbeat_and_logs();
         self.pending = Some(Pending::start(
             self.path,
             Probe::Inspect,
@@ -333,9 +379,15 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     }
     screen.enter(app.state.mouse).map_err(err)?;
     let mut draw = true;
+    let mut last_hb_poll = std::time::Instant::now();
     while !shutdown_requested() {
         draw |= app.poll_probe();
         draw |= app.poll();
+        if last_hb_poll.elapsed() >= Duration::from_secs(2) {
+            app.reload_heartbeat_and_logs();
+            last_hb_poll = std::time::Instant::now();
+            draw = true;
+        }
         if draw {
             let terminal = screen.0.as_mut().ok_or("대시보드 복구 실패")?;
             terminal
@@ -389,11 +441,14 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
                 let result = match app.state.tab {
                     ActiveTab::Repos => app.toggle(),
                     ActiveTab::Menu => app.menu(&mut screen),
-                    ActiveTab::Stream => Ok(()),
+                    ActiveTab::Stream | ActiveTab::Logs => Ok(()),
                 };
                 if let Err(e) = result {
                     app.message(&e);
                 }
+            }
+            Action::ReloadLogs => {
+                app.reload_heartbeat_and_logs();
             }
             _ => {}
         }

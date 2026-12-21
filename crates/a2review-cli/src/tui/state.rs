@@ -23,15 +23,17 @@ pub(super) enum ActiveTab {
     Repos,
     Stream,
     Menu,
+    Logs,
 }
 
 impl ActiveTab {
-    pub(super) const ALL: [Self; 3] = [Self::Repos, Self::Stream, Self::Menu];
+    pub(super) const ALL: [Self; 4] = [Self::Repos, Self::Stream, Self::Menu, Self::Logs];
     fn next(self) -> Self {
         match self {
             Self::Repos => Self::Stream,
             Self::Stream => Self::Menu,
-            Self::Menu => Self::Repos,
+            Self::Menu => Self::Logs,
+            Self::Logs => Self::Repos,
         }
     }
 }
@@ -43,11 +45,12 @@ pub(super) enum Action {
     Stop,
     ToggleMouse,
     Activate,
+    ReloadLogs,
 }
 
 #[derive(Default)]
 pub(super) struct HitAreas {
-    pub tabs: [Rect; 3],
+    pub tabs: [Rect; 4],
     pub list: Rect,
     pub list_rows: Rect,
     pub stream: Rect,
@@ -58,12 +61,16 @@ pub(super) struct State {
     pub repos: Vec<(String, bool)>,
     pub account: String,
     pub daemon: String,
+    pub heartbeat: String,
     pub mouse: bool,
     pub menu_index: usize,
     pub repo_index: usize,
     pub hits: HitAreas,
     pub lines: VecDeque<String>,
     pub scroll: usize,
+    pub log_entries: Vec<String>,
+    pub log_scroll: usize,
+    pub logs_errors_only: bool,
     pub list_offset: usize,
     pub status: String,
     follow_tail: bool,
@@ -76,12 +83,16 @@ impl Default for State {
             repos: Vec::new(),
             account: String::from("확인 중"),
             daemon: String::from("확인 중"),
+            heartbeat: String::new(),
             mouse: true,
             menu_index: 0,
             repo_index: 0,
             hits: HitAreas::default(),
             lines: VecDeque::new(),
             scroll: 0,
+            log_entries: Vec::new(),
+            log_scroll: 0,
+            logs_errors_only: true,
             list_offset: 0,
             status: String::new(),
             follow_tail: true,
@@ -128,7 +139,24 @@ impl State {
         };
     }
 
+    fn max_log_scroll(&self) -> usize {
+        self.log_entries
+            .len()
+            .saturating_sub(usize::from(self.hits.stream.height.saturating_sub(2)))
+    }
+
+    fn scroll_logs_by(&mut self, delta: isize) {
+        self.log_scroll = self
+            .log_scroll
+            .saturating_add_signed(delta)
+            .min(self.max_log_scroll());
+    }
+
     fn scroll_by(&mut self, delta: isize) {
+        if self.tab == ActiveTab::Logs {
+            self.scroll_logs_by(delta);
+            return;
+        }
         self.scroll = self
             .scroll
             .saturating_add_signed(delta)
@@ -176,12 +204,36 @@ impl State {
             KeyCode::Char('1') => self.tab = ActiveTab::Repos,
             KeyCode::Char('2') => self.tab = ActiveTab::Stream,
             KeyCode::Char('3') => self.tab = ActiveTab::Menu,
-            KeyCode::Char('j') | KeyCode::Down if self.tab == ActiveTab::Stream => {
+            KeyCode::Char('4') => {
+                self.tab = ActiveTab::Logs;
+                return Action::ReloadLogs;
+            }
+            KeyCode::Char('e') if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press => {
+                self.logs_errors_only = !self.logs_errors_only;
+                self.log_scroll = 0;
+                return Action::ReloadLogs;
+            }
+            KeyCode::Char('r') if self.tab == ActiveTab::Logs && event.kind == KeyEventKind::Press => {
+                return Action::ReloadLogs;
+            }
+            KeyCode::Char('j') | KeyCode::Down
+                if matches!(self.tab, ActiveTab::Stream | ActiveTab::Logs) =>
+            {
                 self.scroll_by(3)
             }
-            KeyCode::Char('k') | KeyCode::Up if self.tab == ActiveTab::Stream => self.scroll_by(-3),
+            KeyCode::Char('k') | KeyCode::Up
+                if matches!(self.tab, ActiveTab::Stream | ActiveTab::Logs) =>
+            {
+                self.scroll_by(-3)
+            }
             KeyCode::Char('j') | KeyCode::Down => self.list_move(1),
             KeyCode::Char('k') | KeyCode::Up => self.list_move(-1),
+            KeyCode::Char('g') if self.tab == ActiveTab::Logs => {
+                self.log_scroll = 0;
+            }
+            KeyCode::Char('G') if self.tab == ActiveTab::Logs => {
+                self.log_scroll = self.max_log_scroll();
+            }
             KeyCode::Char('g') => {
                 self.scroll = 0;
                 self.follow_tail = false;
@@ -191,7 +243,8 @@ impl State {
                 self.follow_tail = true;
             }
             KeyCode::Enter | KeyCode::Char(' ')
-                if event.kind == KeyEventKind::Press && self.tab != ActiveTab::Stream =>
+                if event.kind == KeyEventKind::Press
+                    && !matches!(self.tab, ActiveTab::Stream | ActiveTab::Logs) =>
             {
                 return Action::Activate;
             }

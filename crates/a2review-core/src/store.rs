@@ -16,6 +16,8 @@ pub struct StateData {
     pub notified: BTreeMap<String, String>,
     #[serde(default)]
     pub daily_counts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub last_skip_reasons: BTreeMap<String, String>,
 }
 
 impl Default for StateData {
@@ -25,6 +27,7 @@ impl Default for StateData {
             records: BTreeMap::new(),
             notified: BTreeMap::new(),
             daily_counts: BTreeMap::new(),
+            last_skip_reasons: BTreeMap::new(),
         }
     }
 }
@@ -124,6 +127,25 @@ impl StateStore {
         let key = Self::daily_key(repo);
         *self.data.daily_counts.entry(key).or_insert(0) += 1;
     }
+
+    pub fn skip_reason_key(repo: &str, pr_number: u64, head_sha: &str) -> String {
+        format!("{repo}#{pr_number}@{}", head_sha.to_lowercase())
+    }
+
+    /// Returns true if the skip reason is new or changed (should emit an event).
+    pub fn record_skip_reason(&mut self, repo: &str, pr_number: u64, head_sha: &str, reason: &str) -> bool {
+        let key = Self::skip_reason_key(repo, pr_number, head_sha);
+        if self.data.last_skip_reasons.get(&key).map(String::as_str) == Some(reason) {
+            return false;
+        }
+        self.data.last_skip_reasons.insert(key, reason.to_string());
+        true
+    }
+
+    pub fn clear_skip_reason(&mut self, repo: &str, pr_number: u64, head_sha: &str) {
+        let key = Self::skip_reason_key(repo, pr_number, head_sha);
+        self.data.last_skip_reasons.remove(&key);
+    }
 }
 
 #[cfg(test)]
@@ -178,6 +200,7 @@ mod tests {
                 round_number: 1,
                 findings_count: 0,
                 cross_family: true,
+                retry_count: 0,
                 updated_at: Utc::now(),
             },
         );

@@ -1,7 +1,7 @@
 use crate::config::{RepoConfig, ReviewerPair, ReviewerProfile};
 use crate::model::{ImplDetection, ModelFamily, PrComment, PrInfo, ReviewVerdict, Verdict};
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub fn strip_code_fences(text: &str) -> String {
@@ -20,8 +20,21 @@ pub fn strip_code_fences(text: &str) -> String {
 }
 
 pub fn extract_families_from_text(text: &str) -> BTreeSet<ModelFamily> {
+    extract_families_from_text_with_aliases(text, &BTreeMap::new())
+}
+
+pub fn extract_families_from_text_with_aliases(
+    text: &str,
+    aliases: &BTreeMap<String, ModelFamily>,
+) -> BTreeSet<ModelFamily> {
     let t = text.trim().to_lowercase();
     let mut out = BTreeSet::new();
+    for (alias, family) in aliases {
+        let a = alias.trim().to_lowercase();
+        if !a.is_empty() && t.contains(&a) {
+            out.insert(family.clone());
+        }
+    }
     if ["gemini", "helium", "neon", "antigravity"]
         .iter()
         .any(|k| t.contains(k))
@@ -82,13 +95,20 @@ pub(crate) fn redact_attribution(value: &str) -> String {
 }
 
 pub fn detect_impl_families(pr: &PrInfo) -> ImplDetection {
+    detect_impl_families_with_aliases(pr, &BTreeMap::new())
+}
+
+pub fn detect_impl_families_with_aliases(
+    pr: &PrInfo,
+    aliases: &BTreeMap<String, ModelFamily>,
+) -> ImplDetection {
     let body = strip_code_fences(&pr.body);
 
     // 1. Explicit header in PR body
     for line in body.lines() {
         if let Some(caps) = impl_line_re().captures(line.trim()) {
             let raw = caps[1].trim().trim_matches('`').trim().to_string();
-            let fams = extract_families_from_text(&raw);
+            let fams = extract_families_from_text_with_aliases(&raw, aliases);
             if !fams.is_empty() {
                 return ImplDetection {
                     families: fams,
@@ -96,6 +116,13 @@ pub fn detect_impl_families(pr: &PrInfo) -> ImplDetection {
                     source: "pr_body_header".to_string(),
                 };
             }
+            // Explicit header present but unrecognized: do not fall through to
+            // heuristic body matching (prevents false positives from PR prose).
+            return ImplDetection {
+                families: BTreeSet::new(),
+                labels: vec![raw],
+                source: "pr_body_header_unknown".to_string(),
+            };
         }
     }
 
@@ -109,7 +136,7 @@ pub fn detect_impl_families(pr: &PrInfo) -> ImplDetection {
             .or_else(|| low.strip_prefix("agent:"))
             .or_else(|| low.strip_prefix("model:"))
         {
-            let fams = extract_families_from_text(rest);
+            let fams = extract_families_from_text_with_aliases(rest, aliases);
             if !fams.is_empty() {
                 label_fams.extend(fams);
                 label_names.push(rest.trim().to_string());
@@ -133,7 +160,7 @@ pub fn detect_impl_families(pr: &PrInfo) -> ImplDetection {
             let s = line.trim();
             if let Some(caps) = impl_line_re().captures(s) {
                 let raw = caps[1].trim().trim_matches('`').trim().to_string();
-                let fams = extract_families_from_text(&raw);
+                let fams = extract_families_from_text_with_aliases(&raw, aliases);
                 if !fams.is_empty() {
                     commit_fams.extend(fams);
                     if !commit_labels.contains(&raw) {
@@ -144,7 +171,7 @@ pub fn detect_impl_families(pr: &PrInfo) -> ImplDetection {
                 .strip_prefix("Co-Authored-By:")
                 .or_else(|| s.strip_prefix("co-authored-by:"))
             {
-                let fams = extract_families_from_text(rest);
+                let fams = extract_families_from_text_with_aliases(rest, aliases);
                 if !fams.is_empty() {
                     commit_fams.extend(fams);
                     let clean = rest.split('<').next().unwrap_or(rest).trim().to_string();
@@ -213,8 +240,19 @@ pub fn select_reviewer<'a>(
     reviewers: &'a [ReviewerProfile],
     allowed_reviewer_pairs: Option<&[ReviewerPair]>,
 ) -> Result<&'a ReviewerProfile, ReviewerSelectionError> {
+    select_eligible_reviewers(impl_families, repo_cfg, reviewers, allowed_reviewer_pairs)
+        .map(|list| list[0])
+}
+
+pub fn select_eligible_reviewers<'a>(
+    impl_families: &BTreeSet<ModelFamily>,
+    repo_cfg: &RepoConfig,
+    reviewers: &'a [ReviewerProfile],
+    allowed_reviewer_pairs: Option<&[ReviewerPair]>,
+) -> Result<Vec<&'a ReviewerProfile>, ReviewerSelectionError> {
     let mut saw_same_family = false;
     let mut saw_cross_family = false;
+    let mut eligible = Vec::new();
     for reviewer in reviewers.iter().filter(|r| {
         r.enabled
             && (repo_cfg.allowed_reviewers.is_empty() || repo_cfg.allowed_reviewers.contains(&r.id))
@@ -232,14 +270,16 @@ pub fn select_reviewer<'a>(
                     })
                 })
         }) {
-            return Ok(reviewer);
+            eligible.push(reviewer);
         }
     }
-    Err(if saw_same_family && !saw_cross_family {
-        ReviewerSelectionError::SameFamily
+    if !eligible.is_empty() {
+        Ok(eligible)
+    } else if saw_same_family && !saw_cross_family {
+        Err(ReviewerSelectionError::SameFamily)
     } else {
-        ReviewerSelectionError::NoEligible
-    })
+        Err(ReviewerSelectionError::NoEligible)
+    }
 }
 
 pub fn is_docs_only(pr: &PrInfo) -> bool {
@@ -677,6 +717,27 @@ mod tests {
                 .id,
             "agy-gemini",
         );
+    }
+
+    #[test]
+    fn resolves_model_aliases_and_blocks_body_heuristic_on_unknown_header() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("우사기닷".into(), ModelFamily::Gpt);
+
+        let mut pr = sample_pr();
+        pr.body = "변경 사항 요약\n\n구현 모델: 우사기닷\n\nClaude Code 자동 수집은 남았습니다.".into();
+        let det = detect_impl_families_with_aliases(&pr, &aliases);
+        assert_eq!(det.source, "pr_body_header");
+        assert!(det.families.contains(&ModelFamily::Gpt));
+        assert!(!det.families.contains(&ModelFamily::Claude));
+
+        let mut unknown_pr = sample_pr();
+        unknown_pr.body =
+            "구현 모델: 미지모델\n\nClaude Code 자동 수집은 남았습니다.".into();
+        let unknown_det = detect_impl_families_with_aliases(&unknown_pr, &aliases);
+        assert_eq!(unknown_det.source, "pr_body_header_unknown");
+        assert!(unknown_det.families.is_empty());
+        assert_eq!(unknown_det.labels, vec!["미지모델"]);
     }
 
     #[test]

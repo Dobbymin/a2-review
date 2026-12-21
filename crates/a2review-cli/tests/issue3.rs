@@ -363,11 +363,11 @@ fn inactive_daemon_stop_and_dry_run_return_to_refreshed_menu() {
         3,
         "{stdout}"
     );
-    assert!(
-        stdout.contains("fixture-user/menu: 0 open PR(s)"),
-        "{stdout}"
-    );
     let calls = f.calls();
+    assert!(
+        calls.contains("gh pr list --repo fixture-user/menu"),
+        "{calls}"
+    );
     assert_eq!(calls.matches("gh auth status").count(), 3, "{calls}");
     assert!(!calls.contains("launchctl bootout"), "{calls}");
     assert!(!calls.contains(" disable "), "{calls}");
@@ -523,7 +523,16 @@ impl Terminal {
     }
 
     fn observe_owned_group(&mut self, path: &std::path::Path) -> libc::pid_t {
-        let pid = fs::read_to_string(path).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let raw = loop {
+            match fs::read_to_string(path) {
+                Ok(text) if !text.trim().is_empty() => break text,
+                _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("timed out waiting for {}: {e}", path.display()),
+                Ok(_) => panic!("timed out waiting for non-empty {}", path.display()),
+            }
+        };
+        let pid = raw.trim().parse().unwrap();
         assert!(pid > 0 && pid != self.pid());
         // SAFETY: only queries the process reported by the owned fixture.
         assert_eq!(unsafe { libc::getsid(pid) }, self.pid());
@@ -618,7 +627,7 @@ fn ctrl_c_returns_to_menu_without_stopping_background_daemon() {
     let mut terminal = Terminal::start(f.command());
     terminal.wait_for("선택: ");
     terminal.send(b"1\r");
-    terminal.wait_for("fixture-user/menu: 0 open PR(s)");
+    terminal.wait_for("Foreground watch started");
     terminal.send(b"\x03");
     terminal.wait_for("선택: ");
 
@@ -716,7 +725,7 @@ fn termination_cleans_owned_streams_without_stopping_daemon() {
         (
             libc::SIGTERM,
             b"1\r",
-            "fixture-user/menu: 0 open PR(s)",
+            "Foreground watch started",
             "watch-pid",
         ),
         (
@@ -779,14 +788,14 @@ fn watch_reloads_repo_edits_and_exits_without_using_stale_config() {
     .unwrap();
 
     let mut direct = f.command();
-    direct.args(["watch", "--dry-run", "--interval", "5"]);
+    direct.args(["watch", "--dry-run", "--verbose", "--interval", "5"]);
     let mut alternate = f.command_for_default_path();
     alternate
         .env("CALLS", &missing_calls)
         .env("WATCH_PID", f.temp.join("another-watch-pid"))
         .arg("--config")
         .arg(&missing_config)
-        .args(["watch", "--dry-run", "--interval", "5"]);
+        .args(["watch", "--dry-run", "--verbose", "--interval", "5"]);
     let mut direct = Terminal::start(direct);
     let mut alternate = Terminal::start(alternate);
 

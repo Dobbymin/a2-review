@@ -11,6 +11,7 @@ pub struct AdapterOutput {
     pub status: ReviewStatus,
     pub text: String,
     pub error: String,
+    pub diagnostic: Option<String>,
 }
 
 pub fn build_review_prompt(input: &ReviewInput, _context_mode: ContextMode) -> String {
@@ -84,40 +85,64 @@ fn expand_adapter_arg(template: &str, values: &[(&str, &str)]) -> String {
     expanded
 }
 
-pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
-    let prompt_file = match tempfile::NamedTempFile::new().and_then(|mut file| {
-        file.write_all(prompt.as_bytes())?;
-        Ok(file)
-    }) {
-        Ok(file) => file,
-        Err(e) => {
-            return AdapterOutput {
-                ok: false,
-                status: ReviewStatus::Failed,
-                text: String::new(),
-                error: format!("failed to prepare prompt file: {e}"),
-            };
-        }
-    };
+fn sanitize_diagnostic(raw: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = SECRET_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?:ghp_|gho_|github_pat_|sk-|AIza)[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9\-._~+/]+=*|(?:api[_-]?key|token)\s*[:=]\s*[^\s,;"']+"#,
+        )
+        .expect("valid diagnostic redaction regex")
+    });
+    let flattened: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t')
+                || c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = flattened.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let redacted = re.replace_all(&collapsed, "[REDACTED]");
+    let mut out = String::new();
+    for ch in redacted.chars().take(400) {
+        out.push(ch);
+    }
+    Some(out)
+}
 
-    let (bin, args): (String, Vec<String>) = match profile.adapter {
-        AdapterKind::Agy => (
+fn build_adapter_command(
+    profile: &ReviewerProfile,
+    prompt: &str,
+    prompt_file_path: &Path,
+    work_dir: &Path,
+) -> std::result::Result<(String, Vec<String>), String> {
+    match profile.adapter {
+        AdapterKind::Agy => Ok((
             profile.bin.clone().unwrap_or_else(|| "agy".into()),
             vec![
-                "--print".into(),
                 "--model".into(),
                 profile.model.clone(),
-                "--mode".into(),
-                "plan".into(),
                 "--disable-slash-commands".into(),
                 "--output-format".into(),
                 "text".into(),
                 "--print-timeout".into(),
                 format!("{}s", profile.timeout_secs),
-                prompt.to_string(),
+                format!("--print={prompt}"),
             ],
-        ),
-        AdapterKind::Gemini => (
+        )),
+        AdapterKind::Gemini => Ok((
             profile.bin.clone().unwrap_or_else(|| "gemini".into()),
             vec![
                 "-m".into(),
@@ -127,8 +152,8 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "-p".into(),
                 prompt.to_string(),
             ],
-        ),
-        AdapterKind::Claude => (
+        )),
+        AdapterKind::Claude => Ok((
             profile.bin.clone().unwrap_or_else(|| "claude".into()),
             vec![
                 "-p".into(),
@@ -138,8 +163,8 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "--permission-mode".into(),
                 "plan".into(),
             ],
-        ),
-        AdapterKind::Codex => (
+        )),
+        AdapterKind::Codex => Ok((
             profile.bin.clone().unwrap_or_else(|| "codex".into()),
             vec![
                 "exec".into(),
@@ -149,17 +174,12 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                 "read-only".into(),
                 prompt.to_string(),
             ],
-        ),
+        )),
         AdapterKind::Custom => {
             let Some(b) = profile.bin.clone() else {
-                return AdapterOutput {
-                    ok: false,
-                    status: ReviewStatus::Failed,
-                    text: String::new(),
-                    error: "custom adapter requires `bin` in config.toml".into(),
-                };
+                return Err("custom adapter requires `bin` in config.toml".into());
             };
-            let pf = prompt_file.path().display().to_string();
+            let pf = prompt_file_path.display().to_string();
             let wd = work_dir.display().to_string();
             let resolved = profile
                 .args_template
@@ -176,7 +196,38 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
                     )
                 })
                 .collect();
-            (b, resolved)
+            Ok((b, resolved))
+        }
+    }
+}
+
+pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) -> AdapterOutput {
+    let prompt_file = match tempfile::NamedTempFile::new().and_then(|mut file| {
+        file.write_all(prompt.as_bytes())?;
+        Ok(file)
+    }) {
+        Ok(file) => file,
+        Err(e) => {
+            return AdapterOutput {
+                ok: false,
+                status: ReviewStatus::Failed,
+                text: String::new(),
+                error: format!("failed to prepare prompt file: {e}"),
+                diagnostic: None,
+            };
+        }
+    };
+
+    let (bin, args) = match build_adapter_command(profile, prompt, prompt_file.path(), work_dir) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return AdapterOutput {
+                ok: false,
+                status: ReviewStatus::Failed,
+                text: String::new(),
+                error: err,
+                diagnostic: None,
+            };
         }
     };
 
@@ -207,6 +258,7 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
             status: status_kind,
             text: String::new(),
             error: format!("Reviewer exited with {status} ({status_kind:?})"),
+            diagnostic: sanitize_diagnostic(&diagnostic),
         };
     }
 
@@ -222,6 +274,7 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
         status: ReviewStatus::Passed,
         text: trimmed.to_owned(),
         error: String::new(),
+        diagnostic: None,
     }
 }
 
@@ -231,6 +284,7 @@ fn failed(reason: &str) -> AdapterOutput {
         status: ReviewStatus::Failed,
         text: String::new(),
         error: reason.into(),
+        diagnostic: None,
     }
 }
 
@@ -475,6 +529,47 @@ printf '%70000s' ' '"#,
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn agy_places_model_before_attached_print_prompt() {
+        let profile = ReviewerProfile {
+            id: "agy-gemini".into(),
+            adapter: AdapterKind::Agy,
+            family: crate::model::ModelFamily::Gemini,
+            model: "gemini-4-neon-medium".into(),
+            bin: Some("/usr/local/bin/agy".into()),
+            args_template: vec![],
+            timeout_secs: 120,
+            enabled: true,
+        };
+        let (bin, args) = build_adapter_command(
+            &profile,
+            "Review this PR",
+            Path::new("/tmp/p"),
+            Path::new("/tmp/w"),
+        )
+        .unwrap();
+        assert_eq!(bin, "/usr/local/bin/agy");
+        assert_eq!(args[0], "--model");
+        assert_eq!(args[1], "gemini-4-neon-medium");
+        assert!(!args.contains(&"--mode".into()));
+        assert_eq!(args.last().unwrap(), "--print=Review this PR");
+    }
+
+    #[test]
+    fn diagnostic_redacts_secrets_and_caps_length() {
+        let long_msg = format!(
+            "Error\x1b[31m ghp_1234567890abcdef Bearer abc.def.ghi token=supersecret api_key=xyz {}",
+            "a".repeat(500)
+        );
+        let d = sanitize_diagnostic(&long_msg).unwrap();
+        assert!(!d.contains("ghp_1234567890abcdef"));
+        assert!(!d.contains("abc.def.ghi"));
+        assert!(!d.contains("supersecret"));
+        assert!(!d.contains("api_key=xyz"));
+        assert!(d.contains("[REDACTED]"));
+        assert!(d.chars().count() <= 400);
+    }
+
     #[test]
     fn custom_adapter_executes_and_strips_github_tokens() {
         let dir =

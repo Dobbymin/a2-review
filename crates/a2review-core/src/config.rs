@@ -1,6 +1,7 @@
 use crate::model::{ContextMode, ModelFamily};
 use crate::{A2ReviewError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -84,6 +85,12 @@ pub struct Config {
     pub max_diff_chars: usize,
     #[serde(default)]
     pub review_unknown: bool,
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, ModelFamily>,
+    #[serde(default = "default_retry_cooldown_secs")]
+    pub retry_cooldown_secs: u64,
+    #[serde(default = "default_max_failure_retries")]
+    pub max_failure_retries: u32,
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     #[serde(default)]
@@ -109,6 +116,12 @@ fn default_max_diff_chars() -> usize {
 }
 fn default_timeout_secs() -> u64 {
     300
+}
+fn default_retry_cooldown_secs() -> u64 {
+    300
+}
+fn default_max_failure_retries() -> u32 {
+    2
 }
 fn default_true() -> bool {
     true
@@ -211,6 +224,19 @@ impl Config {
         {
             return Err(A2ReviewError::Config(
                 "reviewer pairs must name two distinct valid families".into(),
+            ));
+        }
+        if self
+            .model_aliases
+            .iter()
+            .any(|(alias, family)| {
+                alias.trim().is_empty()
+                    || alias.chars().any(char::is_control)
+                    || !valid_reviewer_family(family)
+            })
+        {
+            return Err(A2ReviewError::Config(
+                "model_aliases keys must be non-empty without control characters, and values must be valid families".into(),
             ));
         }
         Ok(())
