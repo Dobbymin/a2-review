@@ -117,16 +117,19 @@ fn failure_hint(stderr_and_stdout: &str) -> Option<(&'static str, &'static str)>
             "unsupported_cli_option",
             "the installed CLI does not accept an option A2Review passes; update the CLI",
         ))
-    } else if low.contains("model")
-        && has(&[
-            "not found",
-            "not supported",
-            "does not exist",
-            "invalid model",
-            "unknown model",
-            "not available",
-        ])
-    {
+    } else if low.lines().any(|line| {
+        line.contains("model")
+            && [
+                "not found",
+                "not supported",
+                "does not exist",
+                "invalid model",
+                "unknown model",
+                "not available",
+            ]
+            .iter()
+            .any(|w| line.contains(w))
+    }) {
         Some((
             "model_unavailable",
             "the configured model is not available to this CLI account; change `model` in config.toml",
@@ -360,7 +363,7 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
         );
         let status_kind = classify_failure(&diagnostic);
         let code = classify_failure_code(status_kind, status);
-        let hint = failure_hint(&diagnostic);
+        let hint = failure_hint(&String::from_utf8_lossy(&stderr));
         let (error, diagnostic) = match hint {
             Some((label, explanation)) => (
                 format!("Reviewer exited with {status} ({status_kind:?}): {explanation}"),
@@ -381,14 +384,17 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
     }
 
     let stdout = if command.reads_result_file {
-        match std::fs::read(result_file.path()) {
-            Ok(answer) if !answer.is_empty() => {
-                if answer.len() > OUTPUT_LIMIT {
-                    return failed("Reviewer exceeded the output limit");
-                }
-                answer
+        // Never fall back to progress output: it can echo the prompt.
+        use std::io::Read;
+        let mut answer = Vec::new();
+        match std::fs::File::open(result_file.path())
+            .and_then(|f| f.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut answer))
+        {
+            Ok(_) if answer.len() > OUTPUT_LIMIT => {
+                return failed("Reviewer exceeded the output limit");
             }
-            _ => stdout,
+            Ok(_) => answer,
+            Err(_) => return failed("Reviewer wrote no final message"),
         }
     } else {
         stdout
@@ -901,6 +907,25 @@ printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
+    fn codex_without_final_message_does_not_use_progress_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let verdict = r#"{"verdict":"PASS","findings":[],"checked_risks":["echoed"]}"#;
+        let bin = script(
+            dir.path(),
+            "codex",
+            &format!("#!/bin/sh\nprintf '%s' '{verdict}'\nexit 0\n"),
+        );
+        let out = run_reviewer(&profile(AdapterKind::Codex, Some(bin)), "x", dir.path());
+        assert!(!out.ok);
+        assert!(
+            out.error.contains("Reviewer returned empty output"),
+            "{}",
+            out.error
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
     fn failure_hint_names_the_cause_without_raw_output() {
         let dir = tempfile::tempdir().unwrap();
         for (body, label) in [
@@ -916,11 +941,19 @@ printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$
                 "echo 'SECRET_MARKER: error: unknown option --tools' >&2; exit 1",
                 "unsupported_cli_option",
             ),
+            (
+                "echo 'model: test-model'; echo 'SECRET_MARKER: sh: rg: not found' >&2; exit 1",
+                "",
+            ),
         ] {
             let bin = script(dir.path(), "cli", &format!("#!/bin/sh\n{body}\n"));
             let out = run_reviewer(&profile(AdapterKind::Codex, Some(bin)), "x", dir.path());
             let diag = out.diagnostic.unwrap();
-            assert!(diag.ends_with(&format!("hint={label}")), "{diag}");
+            if label.is_empty() {
+                assert!(!diag.contains("hint="), "{diag}");
+            } else {
+                assert!(diag.ends_with(&format!("hint={label}")), "{diag}");
+            }
             assert!(!diag.contains("SECRET_MARKER") && !out.error.contains("SECRET_MARKER"));
         }
     }

@@ -406,56 +406,27 @@ pub fn has_valid_cross_review_for_sha(comments: &[PrComment], head_sha: &str) ->
 /// itself is still validated strictly by the caller; only the surrounding
 /// text is ignored. Two or more candidate objects are ambiguous and refused.
 fn extract_verdict_json(text: &str) -> Option<&str> {
-    fn fenced(text: &str) -> Vec<&str> {
-        let mut blocks = Vec::new();
-        let mut rest = text;
-        while let Some(start) = rest.find("```") {
-            let after = &rest[start + 3..];
-            let Some(newline) = after.find('\n') else {
-                break;
-            };
-            let lang = after[..newline].trim();
-            let body = &after[newline + 1..];
-            let Some(end) = body.find("```") else {
-                break;
-            };
-            if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
-                let inside = body[..end].trim();
-                if inside.starts_with('{') {
-                    blocks.push(inside);
+    // Every JSON object in the reply, fenced or not, is a candidate. Only one
+    // may carry a verdict: a reply that quotes another verdict (for example
+    // from the diff) next to its own is ambiguous and refused.
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(offset) = text[index..].find('{') {
+        let start = index + offset;
+        let mut values =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        match values.next() {
+            Some(Ok(value)) => {
+                let end = start + values.byte_offset();
+                if value.get("verdict").is_some() {
+                    found.push(&text[start..end]);
                 }
+                index = end;
             }
-            rest = &body[end + 3..];
+            _ => index = start + 1,
         }
-        blocks
     }
-    fn bare_objects(text: &str) -> Vec<&str> {
-        let mut found = Vec::new();
-        let mut index = 0;
-        while let Some(offset) = text[index..].find('{') {
-            let start = index + offset;
-            let mut values =
-                serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
-            match values.next() {
-                Some(Ok(value)) => {
-                    let end = start + values.byte_offset();
-                    if value.get("verdict").is_some() {
-                        found.push(&text[start..end]);
-                    }
-                    index = end;
-                }
-                _ => index = start + 1,
-            }
-        }
-        found
-    }
-    let fenced = fenced(text);
-    let candidates = if fenced.is_empty() {
-        bare_objects(text)
-    } else {
-        fenced
-    };
-    match candidates.as_slice() {
+    match found.as_slice() {
         [only] => Some(only),
         _ => None,
     }
@@ -890,6 +861,21 @@ mod tests {
             .is_none()
         );
         assert!(parse_review_verdict("I could not review this { change }.").is_none());
+        // A bare verdict next to a fenced one (quoted from the diff) is refused.
+        let fail = r#"{"verdict":"CHANGES_REQUESTED","findings":[{"severity":"high","category":"regression","file_path":"src/lib.rs","line_range":{"start":1,"end":1},"evidence":"e","repro_scenario":"r","required_action":"a"}],"checked_risks":[]}"#;
+        assert!(
+            parse_review_verdict(&format!(
+                "{fail}\nThe diff says:\n\x60\x60\x60json\n{valid}\n\x60\x60\x60"
+            ))
+            .is_none()
+        );
+        // A fenced non-verdict object does not hide the real verdict.
+        assert!(
+            parse_review_verdict(&format!(
+                "package.json:\n\x60\x60\x60json\n{{\"name\":\"x\"}}\n\x60\x60\x60\n{valid}"
+            ))
+            .is_some()
+        );
         for invalid in [
             r#"Verdict: PASS"#,
             r#"["PASS",[],["ok"]]"#,

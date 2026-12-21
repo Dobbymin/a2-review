@@ -320,6 +320,7 @@ fn render_text_pane(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, a
     let inner = Block::bordered().inner(area);
     let width = usize::from(inner.width);
     state.viewport = usize::from(inner.height);
+    state.wrap_width = width;
     let source: Vec<&str> = if logs {
         state.log_entries.iter().map(String::as_str).collect()
     } else {
@@ -461,6 +462,7 @@ pub(in crate::tui) fn wrap(text: &str, width: usize) -> Vec<String> {
         return Vec::new();
     }
     let indent = if width > 20 { "  " } else { "" };
+    let indent_width = text_width(indent);
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut used = 0;
@@ -473,14 +475,17 @@ pub(in crate::tui) fn wrap(text: &str, width: usize) -> Vec<String> {
                 // Break on the space itself and drop it.
                 rows.push(row.trim_end().to_owned());
                 row = indent.to_owned();
-                used = text_width(&row);
+                used = indent_width;
                 space = None;
                 continue;
             }
-            let rest = match space {
-                Some(at) if at > indent.len() && at < row.len() => row.split_off(at),
-                _ => String::new(),
-            };
+            // Carry the last word over only if it fits on the next row.
+            let carry = space.filter(|&at| {
+                at < row.len()
+                    && text_width(&row[..at]) > indent_width
+                    && indent_width + text_width(&row[at..]) + w <= width
+            });
+            let rest = carry.map(|at| row.split_off(at)).unwrap_or_default();
             rows.push(row.trim_end().to_owned());
             row = format!("{indent}{rest}");
             used = text_width(&row);
@@ -599,6 +604,30 @@ mod tests {
         assert_eq!(wrap("aaaa bbbb cccc", 9), vec!["aaaa bbbb", "cccc"]);
         assert_eq!(wrap("가나다라", 4), vec!["가나", "다라"]);
         assert!(wrap("x", 0).is_empty());
+        // Wide characters never push a row past the width.
+        for width in 21..40 {
+            let text = format!("é x {}", "나".repeat(19));
+            for row in wrap(&text, width) {
+                assert!(text_width(&row) <= width, "{width}: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_wrapped_old_line_keeps_the_view_in_place() {
+        let mut state = State::default();
+        state.tab = ActiveTab::Stream;
+        for i in 0..1000 {
+            state.push_line(&format!("{i:04} {}", "x".repeat(120)));
+        }
+        draw(&mut state, 100, 26);
+        let rows_per_line = state.stream_rows / 1000;
+        assert!(rows_per_line >= 2);
+        press(&mut state, KeyCode::PageUp);
+        let held = state.scroll;
+        state.push_line("new");
+        draw(&mut state, 100, 26);
+        assert_eq!(state.scroll, held - rows_per_line);
     }
 
     #[test]

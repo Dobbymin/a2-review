@@ -87,6 +87,7 @@ pub(super) struct State {
     pub(super) log_rows: usize,
     pub(super) viewport: usize,
     pub(super) list_viewport: usize,
+    pub(super) wrap_width: usize,
 }
 
 impl Default for State {
@@ -114,6 +115,7 @@ impl Default for State {
             log_rows: 0,
             viewport: 0,
             list_viewport: 0,
+            wrap_width: 0,
         }
     }
 }
@@ -133,11 +135,16 @@ pub(super) fn clean(text: &str) -> String {
 
 impl State {
     pub fn push_line(&mut self, text: &str) {
-        if self.lines.len() == MAX_LINES {
-            self.lines.pop_front();
-            self.stream_rows = self.stream_rows.saturating_sub(1);
+        if self.lines.len() == MAX_LINES
+            && let Some(front) = self.lines.pop_front()
+        {
+            // Keep the rows the user is reading in place.
+            let dropped = super::widgets::layout::wrap(&front, self.wrap_width)
+                .len()
+                .max(1);
+            self.stream_rows = self.stream_rows.saturating_sub(dropped);
             if !self.follow_tail {
-                self.scroll = self.scroll.saturating_sub(1);
+                self.scroll = self.scroll.saturating_sub(dropped);
             }
         }
         self.lines.push_back(clean(text));
