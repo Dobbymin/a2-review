@@ -174,7 +174,11 @@ impl Fixture {
     }
 
     fn command_for_default_path(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_a2review"));
+        self.command_at(std::path::Path::new(env!("CARGO_BIN_EXE_a2review")))
+    }
+
+    fn command_at(&self, binary: &std::path::Path) -> Command {
+        let mut cmd = Command::new(binary);
         cmd.current_dir(&self.temp)
             .env_clear()
             .env("HOME", &self.temp)
@@ -413,6 +417,30 @@ impl Drop for Terminal {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn dashboard_restores_terminal_and_reopens_after_verified_binary_replacement() {
+    let f = Fixture::new();
+    f.menu_config();
+    let binary = f.temp.join("bin/a2review");
+    let replacement = f.temp.join("bin/a2review-next");
+    fs::copy(env!("CARGO_BIN_EXE_a2review"), &binary).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_a2review"), &replacement).unwrap();
+    let mut cmd = f.command_at(&binary);
+    cmd.arg("--config").arg(f.config()).env("NO_COLOR", "1");
+    let mut terminal = Terminal::start(cmd, 76, 26);
+    terminal.wait_for("\x1b[?1049h");
+    // Fixture stands in for the already verified and activated release.
+    fs::rename(replacement, binary).unwrap();
+    terminal.wait_for("\x1b[?1049l");
+    terminal.wait_for("\x1b[?1049h");
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
+    assert!(
+        !f.temp.join("daemon").exists(),
+        "update must not enable a daemon"
+    );
 }
 
 #[test]

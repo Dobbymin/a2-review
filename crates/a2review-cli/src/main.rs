@@ -338,9 +338,14 @@ fn run_watch_loop(
             }
         }
         drop(review);
-        let until = std::time::Instant::now() + Duration::from_secs(poll_secs.min(86_400));
-        while std::time::Instant::now() < until && !binary.ready_replacement() {
-            thread::sleep(Duration::from_millis(250));
+        let sleep_started = std::time::Instant::now();
+        let interval = Duration::from_secs(poll_secs);
+        while !binary.ready_replacement() {
+            let remaining = interval.saturating_sub(sleep_started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(250)));
         }
         // Never reuse stale repository permissions for the next tick. An
         // invalid, unreadable or deleted config stops the watch without polling.
