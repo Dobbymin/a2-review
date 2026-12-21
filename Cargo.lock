@@ -23,6 +23,7 @@ name = "a2review-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "regex",
  "serde",
  "serde_json",

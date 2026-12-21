@@ -3,6 +3,7 @@ pub mod config;
 pub mod daemon;
 pub mod detect;
 pub mod engine;
+pub mod gate;
 pub mod github;
 pub mod model;
 pub mod store;

@@ -2,11 +2,12 @@ use crate::config::is_repo_slug;
 use crate::model::PrInfo;
 use crate::{A2ReviewError, Result};
 use std::collections::{HashMap, HashSet};
+#[cfg(all(test, unix))]
 use std::fs;
 use std::io;
 use std::process::{Command, Stdio};
 
-const PR_JSON_FIELDS: &str = "number,title,body,isDraft,isCrossRepository,headRefOid,headRefName,baseRefName,changedFiles,labels,files,comments,commits";
+const PR_JSON_FIELDS: &str = "number,title,body,isDraft,isCrossRepository,headRefOid,headRefName,baseRefOid,baseRefName,changedFiles,labels,files,comments,commits";
 const GITHUB_HOST: &str = "github.com";
 const REPOSITORIES_ENDPOINT: &str =
     "user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100";
@@ -258,21 +259,17 @@ impl GhClient {
     }
 
     pub fn post_comment(&self, repo: &str, pr_number: u64, body: &str) -> Result<()> {
-        let tmp = std::env::temp_dir().join(format!(
-            "a2review-comment-{}-{}.md",
-            std::process::id(),
-            pr_number
-        ));
-        fs::write(&tmp, body)?;
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        tmp.write_all(body.as_bytes())?;
+        tmp.flush()?;
         let num = pr_number.to_string();
-        let res = self
+        let out = self
             .command()
             .args(["pr", "comment", &num, "--repo", repo, "--body-file"])
-            .arg(&tmp)
+            .arg(tmp.path())
             .stdin(Stdio::null())
-            .output();
-        let _ = fs::remove_file(&tmp);
-        let out = res?;
+            .output()?;
         if !out.status.success() {
             return Err(A2ReviewError::GitHub(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),

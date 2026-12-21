@@ -32,6 +32,19 @@ pub struct ReviewerProfile {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeterministicCheck {
+    DiffWhitespace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerPair {
+    pub implementer: ModelFamily,
+    pub reviewer: ModelFamily,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub repo: String,
@@ -43,6 +56,8 @@ pub struct RepoConfig {
     pub allowed_reviewers: Vec<String>,
     #[serde(default)]
     pub allow_fork_prs: bool,
+    #[serde(default)]
+    pub deterministic_checks: Vec<DeterministicCheck>,
     #[serde(default)]
     pub review_unknown: Option<bool>,
     #[serde(default)]
@@ -59,8 +74,12 @@ pub struct Config {
     pub gh_bin: String,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
-    #[serde(default = "default_max_rereviews")]
+    #[serde(default = "default_max_rereviews", alias = "max_review_rounds")]
     pub max_rereviews_per_pr: usize,
+    #[serde(default = "default_true")]
+    pub strip_author_metadata: bool,
+    #[serde(default)]
+    pub allowed_reviewer_pairs: Option<Vec<ReviewerPair>>,
     #[serde(default = "default_max_diff_chars")]
     pub max_diff_chars: usize,
     #[serde(default)]
@@ -120,6 +139,31 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     }
 }
 
+impl RepoConfig {
+    pub fn validate_gate_config(&self) -> Result<()> {
+        if self.deterministic_checks.is_empty() {
+            return Ok(());
+        }
+        if self.context_mode != ContextMode::WorktreeReadonly
+            || self.allow_fork_prs
+            || !self.local_path.as_deref().is_some_and(Path::is_absolute)
+            || !is_repo_slug(&self.repo)
+        {
+            return Err(A2ReviewError::Config(
+                "deterministic_checks require worktree-readonly, a valid GitHub repository, an absolute local_path and allow_fork_prs = false".into(),
+            ));
+        }
+        for (i, check) in self.deterministic_checks.iter().enumerate() {
+            if self.deterministic_checks[..i].contains(check) {
+                return Err(A2ReviewError::Config(
+                    "duplicate deterministic check".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).map_err(|e| file_error(path, "read", e))?;
@@ -142,6 +186,9 @@ impl Config {
                 repo.local_path = Some(expand_tilde(p));
             }
         }
+        for repo in &cfg.repos {
+            repo.validate_gate_config()?;
+        }
         Ok(cfg)
     }
 }
@@ -151,6 +198,7 @@ policy_version = "v1"
 gh_bin = "gh"
 poll_interval_secs = 60
 max_rereviews_per_pr = 2
+strip_author_metadata = true
 max_diff_chars = 80000
 review_unknown = false
 state_dir = "~/.cache/a2review"
@@ -729,6 +777,46 @@ pub fn set_repo_context(path: &Path, settings: NewRepo<'_>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_checks_config_is_opt_in_and_fail_closed() {
+        let raw = r#"
+max_review_rounds = 3
+allowed_reviewer_pairs = [{ implementer = "claude", reviewer = "gpt" }]
+[[repos]]
+repo = "owner/repo"
+local_path = "~/review-checkout"
+context_mode = "worktree-readonly"
+deterministic_checks = ["diff-whitespace"]
+"#;
+        let path = Path::new("fixture.toml");
+        let cfg = Config::parse(path, raw).unwrap();
+        assert_eq!(cfg.max_rereviews_per_pr, 3);
+        assert!(cfg.strip_author_metadata);
+        assert_eq!(
+            cfg.allowed_reviewer_pairs.unwrap()[0].reviewer,
+            ModelFamily::Gpt
+        );
+        assert_eq!(
+            cfg.repos[0].deterministic_checks,
+            [DeterministicCheck::DiffWhitespace]
+        );
+        for invalid in [
+            raw.replace("worktree-readonly", "diff-only"),
+            raw.replace("diff-whitespace", "unknown-check"),
+            raw.replace("~/review-checkout", "relative/path"),
+            raw.replace(
+                "[\"diff-whitespace\"]",
+                "[\"diff-whitespace\", \"diff-whitespace\"]",
+            ),
+            format!("{raw}allow_fork_prs = true"),
+        ] {
+            assert!(
+                Config::parse(path, &invalid).is_err(),
+                "invalid fixture accepted"
+            );
+        }
+    }
 
     #[test]
     fn default_config_toml_parses_cleanly() {

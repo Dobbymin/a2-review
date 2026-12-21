@@ -168,7 +168,7 @@ pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
         println!("  1) Foreground Watch   활성 저장소의 PR 감시·리뷰");
         println!("  2) Background Daemon  데몬 시작 또는 로그 보기");
         println!("  3) One-shot Review    열린 PR 1회 점검·리뷰");
-        println!("  4) Dry-run Check      리뷰 없이 매칭 미리보기");
+        println!("  4) Dry-run Check      리뷰·게이트 실행 없이 매칭 미리보기");
         println!("  5) Daemon Stop        백그라운드 데몬 중지·해제");
         println!("  6) 저장소 관리");
         println!("  7) GitHub 인증");
