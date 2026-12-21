@@ -164,7 +164,49 @@ impl RepoConfig {
     }
 }
 
+// Implementer detection and verification use parse_str for family names.
+// Configured custom identifiers must use the very same identity, not a
+// differently-cased/spaced value or a built-in family disguised as Custom.
+fn valid_reviewer_family(family: &ModelFamily) -> bool {
+    match family {
+        ModelFamily::Custom(id) => {
+            !id.is_empty()
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+                && ModelFamily::parse_str(id) == *family
+        }
+        _ => true,
+    }
+}
+
 impl Config {
+    pub fn validate_reviewer_policies(&self) -> Result<()> {
+        if self
+            .reviewers
+            .iter()
+            .any(|r| !valid_reviewer_family(&r.family))
+        {
+            return Err(A2ReviewError::Config(
+                "reviewer family must be built-in or a canonical custom identifier".into(),
+            ));
+        }
+        if self
+            .allowed_reviewer_pairs
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|pair| {
+                !valid_reviewer_family(&pair.implementer)
+                    || !valid_reviewer_family(&pair.reviewer)
+                    || pair.implementer == pair.reviewer
+            })
+        {
+            return Err(A2ReviewError::Config(
+                "reviewer pairs must name two distinct valid families".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).map_err(|e| file_error(path, "read", e))?;
         Self::parse(path, &raw)
@@ -180,6 +222,7 @@ impl Config {
 
     fn parse(path: &Path, raw: &str) -> Result<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|e| file_error(path, "parse", e))?;
+        cfg.validate_reviewer_policies()?;
         cfg.state_dir = expand_tilde(&cfg.state_dir);
         for repo in &mut cfg.repos {
             if let Some(p) = &repo.local_path {
@@ -777,6 +820,60 @@ pub fn set_repo_context(path: &Path, settings: NewRepo<'_>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_reviewer_families_cannot_alias_builtins_or_noncanonical_ids() {
+        let path = Path::new("fixture.toml");
+        for alias in [
+            "claude",
+            "anthropic",
+            "gpt",
+            "openai",
+            "codex",
+            "gemini",
+            "google",
+            " CLAUDE ",
+            "Local-Model",
+            "",
+            "local model",
+            "local\tmodel",
+            "local\0model",
+        ] {
+            let family = ModelFamily::Custom(alias.into());
+            assert!(!valid_reviewer_family(&family));
+            let mut cfg = Config::parse(path, &default_config_toml(None, None)).unwrap();
+            cfg.reviewers[0].family = family.clone();
+            assert!(cfg.validate_reviewer_policies().is_err());
+            cfg.reviewers[0].family = ModelFamily::Gemini;
+            for (implementer, reviewer) in [
+                (family.clone(), ModelFamily::Gpt),
+                (ModelFamily::Gpt, family),
+            ] {
+                cfg.allowed_reviewer_pairs = Some(vec![ReviewerPair {
+                    implementer,
+                    reviewer,
+                }]);
+                assert!(cfg.validate_reviewer_policies().is_err());
+            }
+        }
+        let valid = r#"
+allowed_reviewer_pairs = [{ implementer = "gpt", reviewer = { custom = "local-llama.v2" } }]
+[[reviewers]]
+id = "local"
+adapter = "custom"
+family = { custom = "local-llama.v2" }
+model = "fixture"
+"#;
+        assert!(Config::parse(path, valid).is_ok());
+        assert!(Config::parse(path, &valid.replace("local-llama.v2", "openai")).is_err());
+        assert!(
+            Config::parse(
+                path,
+                r#"allowed_reviewer_pairs = [{ implementer = "gpt", reviewer = "gpt" }]"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn deterministic_checks_config_is_opt_in_and_fail_closed() {

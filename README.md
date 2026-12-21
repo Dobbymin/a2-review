@@ -12,7 +12,7 @@ When an AI coding agent (`Claude Code`, `Codex`, `Gemini CLI`, `Antigravity`, et
   - `diff-only` context by default (no PR checkout); opt-in `worktree-readonly` per repository. Neither is an OS sandbox. Use only trusted reviewer adapters.
   - Fork/cross-repository PRs blocked by default.
   - GitHub tokens (`GITHUB_TOKEN`, `GH_TOKEN`) stripped from reviewer subprocesses.
-  - Re-checks PR HEAD SHA right before posting to prevent stale approvals.
+  - Re-checks PR HEAD before posting; worktree mode also re-checks the base commit.
 - **Flexible execution**:
   - One-shot: `a2review review <PR> --dry-run` / `a2review review <PR>`
   - Foreground terminal watch: `a2review watch` (runs only while terminal is open)
@@ -55,7 +55,7 @@ a2review repo remove owner/repo
 ```
 
 Use **Repository management (6)** to edit an existing repo's context. To
-explicitly opt in to local checkout context when adding a repo, pass
+explicitly opt in to a pinned diff from local Git objects when adding a repo, pass
 `--context-mode worktree-readonly --local-path "/absolute/path/to/checkout"`.
 Repository edits preserve unrelated TOML, including comments. Use
 `--config PATH` to work with an alternative configuration. Authentication is
@@ -91,18 +91,21 @@ allow_fork_prs = false
 deterministic_checks = ["diff-whitespace"]
 ```
 
-Use a trusted full checkout with a matching GitHub `origin`. Sync the exact
-PR base and head commits separately before review. The built-in check uses
-bounded Git operations in a temporary no-checkout worktree: it does not
-fetch, run PR code or accept shell commands. The reviewer receives the diff
-in a separate empty directory. A worktree is not an OS sandbox. Missing
-metadata or objects stop the review rather than bypassing the check.
-`diff-only` and `allow_fork_prs = true` cannot be combined with checks.
-Without configured checks, or on a dry run, the gate reports `SKIPPED`.
-Even without checks, worktree mode now requires the same pre-synced full
-checkout and a confirmed non-fork PR. It reads the pinned diff without
-materializing PR files or loading their tool configuration. For fork reviews
-use diff-only mode. The adapter itself is trusted software, not OS-isolated.
+All `worktree-readonly` reviews require a confirmed same-repository PR and a
+trusted standalone full SHA-1 clone with matching GitHub `origin`. Linked
+worktrees, shallow/partial clones and alternate object stores are unsupported.
+Sync the exact PR base and head separately; A2Review does not fetch them.
+It reads the pinned diff in a private no-checkout worktree and never runs PR
+code or loads PR tool configuration. The trusted reviewer adapter runs from
+an empty directory, not an OS sandbox. Live bounded reviewer capture is
+supported on macOS and Linux; worktree mode also requires system Git.
+
+Checks do not run shell commands and cannot be combined with `diff-only` or
+`allow_fork_prs = true`. Use diff-only for opted-in fork reviews. The gate is
+`SKIPPED` when checks are unconfigured or in a dry run. Missing prerequisites
+still block live worktree review. To re-evaluate the same commit after fixing
+a failed prerequisite, increment `policy_version`. This does not reset the
+round limit or resend an attention notice for the same SHA.
 
 The initial review plus `max_rereviews_per_pr` rereviews are allowed
 (`max_review_rounds` is also accepted). A failed check stops the reviewer.
@@ -110,9 +113,14 @@ Exceeding the round limit requires a human decision. These outcomes are logged,
 stored and announced at most once per SHA, separately from review verdicts.
 If GitHub does not confirm a comment attempt, inspect the PR manually: an
 ambiguous POST is not automatically repeated. Neither notice satisfies
-`verify`. Verification checks the review header format, family, verdict and
-SHA; it does not authenticate the reviewer behind a manually posted header. `review --json`, `watch --once --json` and
-`status --json` include gate outcome, review round and findings count.
+`verify`. Configured worktree review decisions and receipts also bind the
+pinned base commit. An earlier base is not evidence for the current comparison.
+Legacy diff-only verification checks format, family, verdict and HEAD, not
+comment author identity. Headers are not identity attestations; enforce
+trusted reviewer identity through repository policy.
+
+`review --json`, `watch --once --json` and `status --json` include gate outcome,
+review round and findings count.
 
 ### Run modes
 
@@ -157,9 +165,7 @@ In the macOS/Linux interactive dashboard, Ctrl+C stops foreground work or detach
 background log stream; **detaching does not stop the daemon**. A hangup or
 termination signal closes the application and its foreground subprocesses,
 not the installed daemon. Choose
-**Daemon Stop (5)** to stop and unregister it. Interrupting an in-progress
-worktree review can leave its detached checkout in the cache until the next
-review of that PR. A comment already delivered to GitHub is not undone. On other platforms,
+**Daemon Stop (5)** to stop and unregister it. A comment already delivered to GitHub is not undone. On other platforms,
 foreground commands retain their standard console interrupt behavior.
 
 ## License

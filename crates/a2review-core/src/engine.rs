@@ -111,6 +111,7 @@ impl Decision<'_> {
                 pr_number: self.pr.number,
                 head_sha: self.head.clone(),
                 policy_version: self.cfg.policy_version.clone(),
+                base_sha: self.pr.base_ref_oid.to_ascii_lowercase(),
                 impl_families: self.det.families.iter().cloned().collect(),
                 impl_label: self.det.display_label(),
                 reviewer_id: report.reviewer_id.clone().unwrap_or_default(),
@@ -265,9 +266,11 @@ fn decide(
     dry_run: bool,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<ReviewActionReport> {
+    cfg.validate_reviewer_policies()?;
     repo_cfg.validate_gate_config()?;
     let repo = &repo_cfg.repo;
     let gated = !repo_cfg.deterministic_checks.is_empty();
+    let worktree = repo_cfg.context_mode == ContextMode::WorktreeReadonly;
     let mut d = Decision {
         cfg,
         repo,
@@ -325,6 +328,7 @@ fn decide(
     }
     let key = StateStore::record_key(repo, pr.number, &d.head, &cfg.policy_version);
     if let Some(prev) = store.data.records.get(&key)
+        && (!worktree || prev.base_sha.eq_ignore_ascii_case(&pr.base_ref_oid))
         && prev.status != ReviewStatus::Skipped
         && !(gated
             && prev.deterministic_gate_status == GateStatus::Skipped
@@ -368,7 +372,7 @@ fn decide(
     }
     let existing_review = has_valid_cross_review_for_sha(&pr.comments, &d.head);
     // Gated policies must not be bypassed by an existing, ungated comment.
-    if !gated && let Some(verdict) = existing_review {
+    if !worktree && let Some(verdict) = existing_review {
         return Ok(d.report(
             ReviewStatus::Skipped,
             Some(verdict),
@@ -428,9 +432,13 @@ fn decide(
     if dry_run {
         return Ok(d.report(ReviewStatus::Running,None,format!("[DRY-RUN] Would review {repo}#{}@{} with {} ({} / {}), {:?}; no gate or model executed", pr.number, &d.head[..7],reviewer.id,reviewer.family,reviewer.model,repo_cfg.context_mode)));
     }
-    let worktree = repo_cfg.context_mode == ContextMode::WorktreeReadonly;
+    let mut check_names = Vec::new();
     let diff = if worktree {
-        on_log("  Checking the pinned base/head with deterministic checks");
+        on_log(if gated {
+            "  Checking pinned base/head"
+        } else {
+            "  Reading pinned worktree diff (checks skipped)"
+        });
         let read = if gated {
             gate::run_checks
         } else {
@@ -447,6 +455,7 @@ fn decide(
             Ok(result) => {
                 if gated {
                     d.gate = GateStatus::Pass;
+                    check_names = result.check_results;
                 }
                 result.diff
             }
@@ -472,7 +481,8 @@ fn decide(
         on_log("  Fetching PR diff");
         gh.fetch_pr_diff(repo, pr.number, cfg.max_diff_chars)?
     };
-    let input = ReviewInput::new(pr, &diff, d.gate, cfg.strip_author_metadata);
+    let mut input = ReviewInput::new(pr, &diff, d.gate, cfg.strip_author_metadata);
+    input.check_results.checks = check_names;
     let prompt = build_review_prompt(&input, ContextMode::DiffOnly);
     // CLI adapters may load their working directory's project configuration
     // before reading the prompt. Never start one in a PR-controlled checkout.
@@ -498,6 +508,18 @@ fn decide(
             "Reviewer output is not a valid structured ReviewVerdict",
         );
     };
+    if structured
+        .findings
+        .iter()
+        .any(|finding| !pr.files.iter().any(|p| p.path == finding.file_path))
+    {
+        return d.finish(
+            store,
+            gh,
+            ReviewStatus::Failed,
+            "Finding references a file outside the supplied PR file list",
+        );
+    }
     d.findings = structured.findings.len();
     let current = if worktree {
         let latest = gh.view_pr(repo, pr.number)?;
@@ -518,13 +540,24 @@ fn decide(
         );
     }
     let verdict = structured.verdict;
-    let body = render_review_verdict(&structured);
+    let mut body = render_review_verdict(&structured);
+    if worktree {
+        body = format!("{}\n{}", context_marker(&pr.base_ref_oid, gated), body);
+    }
     let label = if d.det.families.is_empty() {
         "Unknown (opted-in)".into()
     } else {
         d.det.display_label()
     };
     let comment = format_review_comment(&label, reviewer, &d.head, verdict, &body);
+    if comment.len() > 65_536 {
+        return d.finish(
+            store,
+            gh,
+            ReviewStatus::Failed,
+            "Rendered review exceeds the comment size limit",
+        );
+    }
     gh.post_comment(repo, pr.number, &comment)?;
     store.increment_today(repo);
     let status = match verdict {
@@ -587,11 +620,31 @@ pub fn poll_once_with_log(
     Ok(reports)
 }
 
+fn context_marker(base: &str, gated: bool) -> String {
+    format!(
+        "<!-- a2review:context:v1;base={};gate={} -->",
+        base.to_ascii_lowercase(),
+        if gated { "diff-whitespace" } else { "skipped" }
+    )
+}
+
+// Preserve the legacy library API. The configured CLI also checks the pinned
+// base and gate marker when verifying a worktree-based policy.
 pub fn verify_pr(
     gh: &GhClient,
     repo: &str,
     pr_number: u64,
     require_docs: bool,
+) -> Result<(bool, String)> {
+    verify_with_config(gh, repo, pr_number, require_docs, None)
+}
+
+pub fn verify_with_config(
+    gh: &GhClient,
+    repo: &str,
+    pr_number: u64,
+    require_docs: bool,
+    cfg: Option<&Config>,
 ) -> Result<(bool, String)> {
     let pr = gh.view_pr(repo, pr_number)?;
     if !require_docs && is_docs_only(&pr) {
@@ -601,14 +654,68 @@ pub fn verify_pr(
     if !valid_oid(&head_sha) {
         return Ok((false, "FAIL: invalid PR HEAD SHA".into()));
     }
+    let repo_cfg = cfg.and_then(|c| c.repos.iter().find(|r| r.repo.eq_ignore_ascii_case(repo)));
+    let required_marker =
+        if let Some(r) = repo_cfg.filter(|r| r.context_mode == ContextMode::WorktreeReadonly) {
+            if !valid_oid(&pr.base_ref_oid) || pr.is_cross_repository != Some(false) {
+                return Ok((
+                    false,
+                    "FAIL: unverified worktree base or fork provenance".into(),
+                ));
+            }
+            Some(context_marker(
+                &pr.base_ref_oid,
+                !r.deterministic_checks.is_empty(),
+            ))
+        } else {
+            None
+        };
+    if let Some(cfg) = cfg
+        && cfg.state_dir.join("state.json").try_exists()?
+    {
+        let store = StateStore::load(&cfg.state_dir)?;
+        let key = StateStore::record_key(repo, pr.number, &head_sha, &cfg.policy_version);
+        if let Some(r) = store.data.records.get(&key)
+            && (required_marker.is_none() || r.base_sha.eq_ignore_ascii_case(&pr.base_ref_oid))
+            && matches!(
+                r.status,
+                ReviewStatus::NeedsHuman
+                    | ReviewStatus::DeterministicFailed
+                    | ReviewStatus::SameFamilyBlocked
+                    | ReviewStatus::Running
+            )
+        {
+            return Ok((
+                false,
+                format!("FAIL: local review status is {:?}", r.status),
+            ));
+        }
+    }
     // An attention notice is not proof of a model verdict. An older PASS must
     // not supersede a later blocker; a subsequent independent review can.
     let start = pr
         .comments
         .iter()
-        .rposition(|c| is_attention(&c.body, &head_sha))
+        .rposition(|c| c.viewer_did_author && is_attention(&c.body, &head_sha))
         .map_or(0, |i| i + 1);
-    match has_valid_cross_review_for_sha(&pr.comments[start..], &head_sha) {
+    // New receipts have a fixed header, a machine receipt line, then the
+    // pinned context line. Do not look for it anywhere in review prose.
+    let current: Vec<_> = pr.comments[start..]
+        .iter()
+        .filter(|c| {
+            required_marker.as_ref().is_none_or(|marker| {
+                c.body.split_once("\n\n").is_some_and(|(_, body)| {
+                    let mut lines = body.lines();
+                    lines
+                        .next()
+                        .is_some_and(|line| line.starts_with("<!-- a2review:sha="))
+                        && lines.next() == Some(marker.as_str())
+                })
+            })
+        })
+        .cloned()
+        .collect();
+    match has_valid_cross_review_for_sha(&current, &head_sha) {
         Some(Verdict::Pass) => Ok((
             true,
             format!("PASS: {repo}#{pr_number} SHA {head_sha} has valid cross-model PASS"),
@@ -635,6 +742,7 @@ mod tests {
     use super::*;
     use crate::config::{AdapterKind, ReviewerProfile};
     use crate::model::{ModelFamily, PrCommit, PrFile};
+    use std::fs;
 
     fn test_config(state_dir: std::path::PathBuf) -> (Config, RepoConfig) {
         let repo_cfg = RepoConfig {

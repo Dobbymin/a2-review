@@ -165,6 +165,7 @@ mod tests {
                 pr_number: 7,
                 head_sha: "a".repeat(40),
                 policy_version: "v1".into(),
+                base_sha: String::new(),
                 impl_families: vec![ModelFamily::Claude],
                 impl_label: "Claude Code".into(),
                 reviewer_id: "agy-gemini".into(),

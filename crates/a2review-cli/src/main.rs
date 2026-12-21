@@ -5,7 +5,7 @@ mod tui;
 
 use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
-use a2review_core::engine::{poll_once_with_log, verify_pr};
+use a2review_core::engine::{poll_once_with_log, verify_with_config};
 use a2review_core::github::GhClient;
 use a2review_core::model::{GateStatus, ReviewActionReport, ReviewStatus};
 use a2review_core::store::StateStore;
@@ -390,8 +390,8 @@ fn run() -> std::result::Result<ExitCode, String> {
             let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
             let target_repo = resolve_repo(&cfg, repo.as_deref())?;
             let gh = GhClient::new(&cfg.gh_bin);
-            let (passed, msg) =
-                verify_pr(&gh, &target_repo, pr, require_docs).map_err(|e| e.to_string())?;
+            let (passed, msg) = verify_with_config(&gh, &target_repo, pr, require_docs, Some(&cfg))
+                .map_err(|e| e.to_string())?;
             println!("{msg}");
             Ok(if passed {
                 ExitCode::SUCCESS

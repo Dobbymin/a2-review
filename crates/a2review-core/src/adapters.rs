@@ -1,10 +1,9 @@
 use crate::config::{AdapterKind, ReviewerProfile};
 use crate::model::{ContextMode, ReviewInput, ReviewStatus};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct AdapterOutput {
@@ -167,99 +166,180 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return AdapterOutput {
-                ok: false,
-                status: ReviewStatus::Failed,
-                text: String::new(),
-                error: format!("failed to spawn `{bin}`: {e}"),
-            };
-        }
+    let (status, stdout, stderr) = match capture(cmd, Duration::from_secs(profile.timeout_secs)) {
+        Ok(output) => output,
+        Err(reason) => return failed(reason),
     };
-
-    let deadline = Instant::now() + Duration::from_secs(profile.timeout_secs);
-    let mut timed_out = false;
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(200));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                break None;
-            }
-        }
-    };
-
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
-
-    if timed_out {
+    if !status.success() {
+        // Classify locally without retaining possibly sensitive process diagnostics.
+        let diagnostic = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&stderr),
+            String::from_utf8_lossy(&stdout)
+        );
+        let status_kind = classify_failure(&diagnostic);
         return AdapterOutput {
             ok: false,
-            status: ReviewStatus::Failed,
+            status: status_kind,
             text: String::new(),
-            error: format!("{bin} timed out after {}s", profile.timeout_secs),
+            error: format!("Reviewer exited with {status} ({status_kind:?})"),
         };
     }
 
-    match exit_status {
-        Some(st) if st.success() => {
-            let trimmed = stdout.trim().to_string();
-            if trimmed.is_empty() {
-                AdapterOutput {
-                    ok: false,
-                    status: ReviewStatus::Failed,
-                    text: String::new(),
-                    error: format!("{bin} returned empty output"),
+    let Ok(stdout) = String::from_utf8(stdout) else {
+        return failed("Reviewer output is not UTF-8");
+    };
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return failed("Reviewer returned empty output");
+    }
+    AdapterOutput {
+        ok: true,
+        status: ReviewStatus::Passed,
+        text: trimmed.to_owned(),
+        error: String::new(),
+    }
+}
+
+fn failed(reason: &str) -> AdapterOutput {
+    AdapterOutput {
+        ok: false,
+        status: ReviewStatus::Failed,
+        text: String::new(),
+        error: reason.into(),
+    }
+}
+
+type Captured = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn capture(_: Command, _: Duration) -> Result<Captured, &'static str> {
+    Err("Reviewer process capture requires macOS or Linux; no reviewer launched")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn capture(mut command: Command, timeout: Duration) -> Result<Captured, &'static str> {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+
+    const OUTPUT_LIMIT: usize = 64 * 1024;
+
+    fn nonblocking(fd: i32) -> Result<(), &'static str> {
+        // SAFETY: fd is a live pipe owned by the parent.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err("Could not configure bounded reviewer capture");
+        }
+        Ok(())
+    }
+
+    fn drain(pipe: &mut Option<impl Read>, captured: &mut Vec<u8>) -> Result<bool, &'static str> {
+        let Some(reader) = pipe else { return Ok(false) };
+        let mut chunk = [0_u8; 8192];
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *pipe = None;
+                Ok(true)
+            }
+            Ok(n) => {
+                if captured.len() + n > OUTPUT_LIMIT {
+                    return Err("Reviewer exceeded the output limit");
                 }
-            } else {
-                AdapterOutput {
-                    ok: true,
-                    status: ReviewStatus::Passed,
-                    text: trimmed,
-                    error: String::new(),
+                captured.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err("Could not read reviewer output"),
+        }
+    }
+
+    let started = Instant::now();
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|_| "Could not spawn reviewer")?;
+    let pid = child.id() as libc::pid_t;
+    let mut can_signal = true;
+    let result = (|| {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        nonblocking(
+            stdout_pipe
+                .as_ref()
+                .ok_or("Missing reviewer stdout pipe")?
+                .as_raw_fd(),
+        )?;
+        nonblocking(
+            stderr_pipe
+                .as_ref()
+                .ok_or("Missing reviewer stderr pipe")?
+                .as_raw_fd(),
+        )?;
+        loop {
+            if started.elapsed() >= timeout {
+                return Err("Reviewer timed out");
+            }
+            let out_progress = drain(&mut stdout_pipe, &mut stdout)?;
+            let err_progress = drain(&mut stderr_pipe, &mut stderr)?;
+            if stdout_pipe.is_none() && stderr_pipe.is_none() {
+                // Observe exit without reaping, so the PID/group cannot be reused
+                // before terminating any processes still in the reviewer's group.
+                let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let waited = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut status,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if waited < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::ECHILD) {
+                        can_signal = false;
+                    }
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err("Could not monitor reviewer process");
+                    }
+                } else if status.si_signo != 0 {
+                    return Ok((stdout, stderr));
                 }
             }
-        }
-        Some(st) => {
-            let combined = format!("{stderr}\n{stdout}");
-            let status = classify_failure(&combined);
-            AdapterOutput {
-                ok: false,
-                status,
-                text: String::new(),
-                error: format!("{bin} exited with {st} ({status:?})"),
+            if !out_progress && !err_progress {
+                std::thread::sleep(
+                    Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())),
+                );
             }
         }
-        None => AdapterOutput {
-            ok: false,
-            status: ReviewStatus::Failed,
-            text: String::new(),
-            error: format!("{bin} terminated unexpectedly"),
-        },
+    })();
+
+    if can_signal {
+        // SAFETY: process_group(0) created this group and the leader is still
+        // unreaped. This cleans same-group descendants, not a containment sandbox.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let status = child.wait().map_err(|_| "Could not reap reviewer");
+    match result {
+        Ok((stdout, stderr)) => Ok((status?, stdout, stderr)),
+        Err(reason) => Err(reason),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::model::ModelFamily;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::fs;
 
     #[test]
@@ -283,7 +363,7 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
         assert_eq!(payload["diff"], diff);
-        assert_eq!(payload["check_results"], "SKIPPED");
+        assert_eq!(payload["check_results"]["status"], "SKIPPED");
     }
 
     #[test]
@@ -299,6 +379,65 @@ mod tests {
         assert_eq!(classify_failure("unexpected exit 1"), ReviewStatus::Failed);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn shell_fixture(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn drains_both_streams_and_keeps_complete_verdict() {
+        let command = shell_fixture(
+            r#"printf '%50000s' ' ' ; printf '%55000s' ' ' >&2
+printf '%s' '{"verdict":"PASS","findings":[],"checked_risks":["Empty list stays ordered."]}'"#,
+        );
+        let (status, out, err) = capture(command, Duration::from_secs(5)).unwrap();
+        assert!(status.success());
+        assert!(out.len() > 50_000);
+        assert_eq!(err.len(), 55_000);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(crate::detect::parse_review_verdict(text).is_some());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn refuses_oversized_output_even_after_complete_verdict() {
+        let command = shell_fixture(
+            r#"printf '%s' '{"verdict":"PASS","findings":[],"checked_risks":["Empty list stays ordered."]}'
+printf '%70000s' ' '"#,
+        );
+        assert_eq!(
+            capture(command, Duration::from_secs(5)).unwrap_err(),
+            "Reviewer exceeded the output limit"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn timeout_cleans_descendant_still_holding_output_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = shell_fixture(
+            "(printf started > started; /bin/sleep 1; printf survived > survived) & exit 0",
+        );
+        command.current_dir(dir.path());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            capture(command, Duration::from_millis(500)).unwrap_err(),
+            "Reviewer timed out"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(dir.path().join("started").is_file());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!dir.path().join("survived").exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn custom_adapter_executes_and_strips_github_tokens() {
         let dir =

@@ -104,7 +104,14 @@ pub struct ReviewInput {
     pub base_branch: String,
     pub changed_files: Vec<String>,
     pub diff: String,
-    pub check_results: GateStatus,
+    pub check_results: ReviewChecks,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewChecks {
+    pub status: GateStatus,
+    /// Fixed check names/status only, never captured command output.
+    pub checks: Vec<String>,
 }
 
 impl ReviewInput {
@@ -124,7 +131,10 @@ impl ReviewInput {
             base_branch: pr.base_ref_name.clone(),
             changed_files: pr.files.iter().map(|f| f.path.clone()).collect(),
             diff: diff.into(),
-            check_results,
+            check_results: ReviewChecks {
+                status: check_results,
+                checks: vec![],
+            },
         }
     }
 }
@@ -274,6 +284,8 @@ pub struct ReviewRecord {
     pub pr_number: u64,
     pub head_sha: String,
     pub policy_version: String,
+    #[serde(default)]
+    pub base_sha: String,
     pub impl_families: Vec<ModelFamily>,
     pub impl_label: String,
     pub reviewer_id: String,

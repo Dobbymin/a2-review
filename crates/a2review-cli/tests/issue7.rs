@@ -25,6 +25,7 @@ case "$*" in
     printf '%s\n' 'diff --git a/sample.txt b/sample.txt' '-before' '+after' ;;
   'pr comment 42 --repo fixture-owner/review-demo --body-file '*)
     [ -n "$7" ] && [ -f "$7" ] || exit 91
+    [ ! -f "$dir/comment-unconfirmed" ] || exit 93
     /bin/cat "$7" > "$dir/comment" ;;
   *) printf 'unexpected fake gh request\n' >&2; exit 91 ;;
 esac
@@ -33,6 +34,8 @@ const REVIEWER: &str = r#"#!/bin/sh
 dir=${0%/*}
 [ "$#" -eq 1 ] && [ -f "$1" ] || exit 91
 printf 'called\n' >> "$dir/reviewer-calls"
+pwd > "$dir/reviewer-cwd"
+[ ! -e sample.txt ] || exit 94
 /bin/cat "$1" > "$dir/prompt"
 /bin/cat "$dir/reviewer-output"
 "#;
@@ -293,6 +296,7 @@ fn passing_gate_yields_blinded_prompt_and_verify_compatible_receipt() {
         "feature/fixture",
         "sample.txt",
         "+second page",
+        "diff-whitespace: PASS",
     ] {
         assert!(prompt.contains(retained), "{prompt}");
     }
@@ -382,4 +386,116 @@ fn gate_refuses_a_checkout_from_a_different_repository() {
     f.pr(&head, Some(false), Some(&base), &[]);
     assert_eq!(f.review()["status"], "deterministic_failed");
     f.no_reviewer();
+}
+
+#[test]
+fn changing_worktree_base_invalidates_prior_receipt_and_cache_at_same_head() {
+    let f = Fixture::new();
+    f.gate("worktree-readonly", false);
+    let (base, head) = f.checkout("second page\n");
+    f.pr(&head, Some(false), Some(&base), &[]);
+    assert_eq!(f.review()["status"], "passed");
+    let old_receipt = f.read("comment");
+    f.pr(&head, Some(false), Some(&base), &[&old_receipt]);
+    assert!(f.run(&["verify", "42"]).status.success());
+
+    f.git(&["switch", "--quiet", "-c", "different-base", &base]);
+    f.write("checkout/other.txt", "ordinary base branch change\n");
+    f.git(&["add", "--", "other.txt"]);
+    f.git(&["commit", "-qm", "different base"]);
+    let new_base = f.git(&["rev-parse", "HEAD"]);
+    f.pr(&head, Some(false), Some(&new_base), &[&old_receipt]);
+    assert!(!f.run(&["verify", "42"]).status.success());
+    assert_eq!(f.review()["status"], "passed");
+    assert_eq!(f.read("reviewer-calls").lines().count(), 2);
+    let updated_receipt = f.read("comment");
+    assert_ne!(updated_receipt, old_receipt);
+    f.pr(
+        &head,
+        Some(false),
+        Some(&new_base),
+        &[&old_receipt, &updated_receipt],
+    );
+    assert!(f.run(&["verify", "42"]).status.success());
+}
+
+#[test]
+fn worktree_without_checks_reviews_pinned_diff_from_empty_private_cwd() {
+    let f = Fixture::new();
+    f.config(
+        "gemini",
+        "",
+        &format!(
+            "context_mode = 'worktree-readonly'\nlocal_path = '{}/checkout'",
+            f.root().display(),
+        ),
+    );
+    let (base, head) = f.checkout("second page  \n");
+    f.pr(&head, Some(false), Some(&base), &[]);
+    let report = f.review();
+    assert_eq!(report["status"], "passed");
+    assert_eq!(report["deterministic_gate_status"], "SKIPPED");
+    assert!(f.read("prompt").contains("+second page"));
+    let cwd = f.read("reviewer-cwd");
+    assert!(cwd.contains("a2review-input-"), "{cwd:?}");
+    assert!(
+        !Path::new(cwd.trim()).exists(),
+        "temporary reviewer directory was retained"
+    );
+    assert!(!f.read("gh-calls").contains("pr diff"));
+    assert_eq!(
+        f.git(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unrelated_attention_marker_does_not_supersede_valid_pass() {
+    let f = Fixture::new();
+    f.config("gemini", "", "");
+    assert_eq!(f.review()["status"], "passed");
+    let receipt = f.read("comment");
+    let notice = format!("<!-- a2review:attention:v1:{HEAD} -->\nFixture notice");
+    f.pr(HEAD, Some(false), None, &[&receipt, &notice]);
+    let mut pr: Value = serde_json::from_str(&f.read("pr.json")).unwrap();
+    pr["comments"][1]["author"]["login"] = json!("unrelated-fixture-user");
+    pr["comments"][1]["viewerDidAuthor"] = json!(false);
+    f.write("pr.json", &pr.to_string());
+    assert!(f.run(&["verify", "42"]).status.success());
+}
+
+#[test]
+fn unconfirmed_attention_post_is_not_repeated_or_treated_as_pass() {
+    let f = Fixture::new();
+    f.gate("worktree-readonly", false);
+    f.write(
+        "comment-unconfirmed",
+        "simulated local failure after dispatch",
+    );
+    let (base, head) = f.checkout("second page  \n");
+    f.pr(&head, Some(false), Some(&base), &[]);
+    let first = f.review();
+    assert_eq!(first["status"], "deterministic_failed");
+    assert!(first["message"].as_str().unwrap().contains("unconfirmed"));
+    assert!(f.read("comment").is_empty());
+    let repeat = f.review();
+    assert_eq!(repeat["status"], "deterministic_failed");
+    assert!(repeat["message"].as_str().unwrap().contains("unconfirmed"));
+    assert_eq!(f.post_count(), 1);
+    f.no_reviewer();
+    assert!(!f.run(&["verify", "42"]).status.success());
+}
+
+#[test]
+fn finding_outside_supplied_files_is_not_posted() {
+    let f = Fixture::new();
+    f.config("gemini", "", "");
+    f.write(
+        "reviewer-output",
+        &CHANGES.replace("sample.txt", "unrelated.txt"),
+    );
+    assert_eq!(f.review()["status"], "failed");
+    assert_eq!(f.post_count(), 0);
 }
