@@ -251,6 +251,9 @@ fn run_watch_loop(
     let load = || Config::load(cfg_path).map_err(|e| e.to_string());
     let mut cfg = load()?;
     let binary = update_runtime::RunningBinary::capture();
+    if !binary.matches_tui_parent() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let opts = ReviewOptions {
         dry_run,
         force: false,

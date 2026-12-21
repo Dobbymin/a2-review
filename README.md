@@ -26,7 +26,7 @@ gh release download --repo Dobbymin/a2-review --pattern install.sh
 bash install.sh
 ```
 
-If you already installed with Cargo, use the same steps once to replace the binary in the Cargo bin directory. Close A2Review first. If the daemon is active, do the migration during a maintenance window. Do not force an active review to stop. Start the installer only when the daemon has been stopped. The installer does not change daemon definitions, settings, or history. It refuses migration if it cannot confirm that A2Review is idle. After migration, start the daemon again only if you intend to keep using it.
+If you already installed with Cargo, use the same steps once to replace the binary in the Cargo bin directory. Close A2Review first. If the daemon is active, do the migration during a maintenance window. Do not force an active review to stop. Start the installer only when the daemon has been stopped, and do not reopen A2Review or restart the daemon until installation finishes. If your existing binary is not in the default Cargo bin directory, set `CARGO_INSTALL_ROOT` to the directory containing its `bin` directory. The installer does not change daemon definitions, settings, or history. It refuses migration if it cannot confirm that A2Review is idle. After migration, start the daemon again only if you intend to keep using it.
 
 From a release installation, use `a2review update` for later updates. It checks the official GitHub release digests and waits for active reviews before replacing the executable. It restores the old binary if the new binary fails its startup or configuration compatibility probe. Running watch and dashboard sessions reload at a safe boundary. Daemons keep their schedules and use the new binary at the next scheduled run.
 

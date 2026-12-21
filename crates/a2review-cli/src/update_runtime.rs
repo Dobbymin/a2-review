@@ -35,6 +35,7 @@ impl RunningBinary {
                     || parent.uid() != uid
                     || parent.mode() & 0o022 != 0
                     || binary.uid() != uid
+                    || binary.mode() & 0o7022 != 0
                 {
                     return None;
                 }
@@ -45,7 +46,7 @@ impl RunningBinary {
         }
     }
 
-    fn replaced(&self) -> bool {
+    pub(crate) fn replaced(&self) -> bool {
         #[cfg(unix)]
         if let Some((path, original)) = &self.installed {
             return installed_identity(path).is_ok_and(|current| current != *original);
@@ -65,14 +66,35 @@ impl RunningBinary {
         false
     }
 
+    pub(crate) fn generation(&self) -> Option<String> {
+        #[cfg(unix)]
+        if let Some((_, (dev, ino))) = &self.installed {
+            return Some(format!("{dev}:{ino}"));
+        }
+        None
+    }
+
+    pub(crate) fn matches_tui_parent(&self) -> bool {
+        std::env::var("A2REVIEW_TUI_GENERATION")
+            .map(|expected| self.generation().as_deref() == Some(expected.as_str()))
+            .unwrap_or(true)
+    }
+
     /// The outer option distinguishes an update in progress from an install
     /// that the self-updater is not allowed to manage.
     pub(crate) fn admit_review(&self) -> Result<Option<Option<File>>, String> {
         #[cfg(unix)]
         if let Some((path, original)) = &self.installed {
             let lock = review_lock(path).map_err(|e| e.to_string())?;
+            let migration = path
+                .parent()
+                .expect("installation parent")
+                .join(".a2review-install.lock/installing");
             match lock.try_lock_shared() {
-                Ok(()) if installed_identity(path).ok().as_ref() == Some(original) => {
+                Ok(())
+                    if !migration.exists()
+                        && installed_identity(path).ok().as_ref() == Some(original) =>
+                {
                     return Ok(Some(Some(lock)));
                 }
                 Ok(()) | Err(TryLockError::WouldBlock) => return Ok(None),

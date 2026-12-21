@@ -35,11 +35,11 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
       - name: Verify release ref and native architecture
@@ -55,7 +55,9 @@ jobs:
           fi
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      # Some fixtures execute newly written scripts. Serial execution prevents
+      # another fixture's fork from briefly inheriting the writable descriptor.
+      - run: cargo test --locked --workspace -- --test-threads=1
       - run: bash scripts/test-install-release.sh
       - name: Build and smoke-test native asset
         shell: bash
@@ -69,7 +71,7 @@ jobs:
             test "$version" = "a2review ${GITHUB_REF_NAME#v}"
           fi
           "dist/a2review-$TARGET" update --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: a2review-${{ matrix.target }}
           path: dist/a2review-${{ matrix.target }}
@@ -79,10 +81,10 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: a2review-*
           merge-multiple: true
@@ -95,7 +97,7 @@ jobs:
           cd release
           sha256sum a2review-aarch64-apple-darwin a2review-x86_64-unknown-linux-gnu a2review-aarch64-unknown-linux-gnu install.sh > SHA256SUMS
           sha256sum --check SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets
           path: release/

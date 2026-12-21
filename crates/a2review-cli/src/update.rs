@@ -1,8 +1,7 @@
 use serde_json::Value;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -220,30 +219,34 @@ fn check_target(path: &Path) -> io::Result<Metadata> {
     Ok(metadata)
 }
 
-fn transaction_lock(parent: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(parent.join(".a2review-update.lock"))?;
-    let m = file.metadata()?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
-        || m.nlink() != 1
-    {
-        return Err(bad("Unsafe a2review update lock file"));
+struct TransactionLock {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Drop for TransactionLock {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.is_dir() && (meta.dev(), meta.ino()) == self.identity)
+        {
+            let _ = fs::remove_dir(&self.path);
+        }
     }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return Err(bad(format!(
-            "Cannot lock a2review installation; another update may be running: {error}"
-        )));
-    }
-    Ok(file)
+}
+
+fn transaction_lock(parent: &Path) -> io::Result<TransactionLock> {
+    // The shell bootstrap takes the same portable, atomic directory lock.
+    let path = parent.join(".a2review-install.lock");
+    DirBuilder::new().mode(0o700).create(&path).map_err(|e| {
+        bad(format!(
+            "Another installation or update may be running: {e}"
+        ))
+    })?;
+    let meta = fs::symlink_metadata(&path)?;
+    Ok(TransactionLock {
+        path,
+        identity: (meta.dev(), meta.ino()),
+    })
 }
 
 fn verify_version(path: &Path, expected: &str, scratch: &Path) -> io::Result<()> {
@@ -287,7 +290,7 @@ pub struct PreparedUpdate {
     version: String,
     before: Metadata,
     activated: Option<Metadata>,
-    _lock: File,
+    _lock: TransactionLock,
 }
 
 impl PreparedUpdate {

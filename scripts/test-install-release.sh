@@ -38,6 +38,8 @@ cat > "$FIXTURES/$asset" <<'MOCK'
 [[ "$*" == '--version' ]] || exit 1
 [[ "${SCENARIO:-}" != fails_after_swap || "$0" != "$destination" ]] || exit 1
 echo "a2review ${CANDIDATE_VERSION:-1.1.0}"
+if [[ "${SCENARIO:-}" == bad_version_exit ||
+  "${SCENARIO:-}" == bad_installed_version_exit && "$0" == "$destination" ]]; then exit 9; fi
 MOCK
 
 generate_manifest() {
@@ -58,6 +60,7 @@ case "$1" in
     printf '%s\n' "${TAG:-v1.1.0}" "sha256:$BINARY_DIGEST" "sha256:$MANIFEST_DIGEST"
     ;;
   release)
+    [[ -d "$CARGO_INSTALL_ROOT/bin/.a2review-install.lock/installing" ]] || exit 1
     [[ "$2" == download && "$*" == *--pattern*SHA256SUMS* ]] || exit 1
     while [[ "$1" != --dir ]]; do shift; done
     cp "$FIXTURES/$asset" "$FIXTURES/SHA256SUMS" "$2/"
@@ -94,10 +97,25 @@ expect_rejection daemon_busy 'before migrating'
 expect_rejection bad_binary 'Binary digest mismatch'
 expect_rejection bad_manifest 'Manifest digest mismatch'
 expect_rejection fails_after_swap 'Restoring previous state'
+expect_rejection bad_version_exit 'staged binary failed'
+expect_rejection bad_installed_version_exit 'Restoring previous state'
 CANDIDATE_VERSION=9.9.9 expect_rejection mismatched_version 'staged binary failed'
 TAG=v0.9.0 expect_rejection older_release 'installed version is newer'
+lock=$CARGO_INSTALL_ROOT/bin/.a2review-install.lock
+mkdir "$lock"
+expect_rejection busy_installer 'Another installation is running'
+[[ -d "$lock" ]]
+rmdir "$lock"
+
+ln "$destination" "$test_root/mock/a2review"
+expect_rejection wrong_path 'a2review on PATH is not at this Cargo bin path'
+rm "$test_root/mock/a2review"
+
+# Cargo builds with review admission can leave the runtime marker behind.
+touch "$CARGO_INSTALL_ROOT/bin/.a2review-running.lock"
 bash "$installer" >/dev/null
 [[ "$("$destination" --version)" == 'a2review 1.1.0' ]]
+[[ -f "$CARGO_INSTALL_ROOT/bin/.a2review-running.lock" ]]
 [[ "$(cat "$HOME/.config/a2review/config.toml")" == 'preserve this config' ]]
 [[ ! -e "$CARGO_INSTALL_ROOT/bin/.a2review-install.lock" ]]
 rm "$destination"

@@ -159,6 +159,7 @@ struct Dashboard<'a> {
     state: State,
     capture: Option<Capture>,
     capture_kind: Option<CaptureKind>,
+    deferred_capture: Option<CaptureKind>,
     pending: Option<Pending>,
     onboard: bool,
 }
@@ -168,8 +169,20 @@ impl Dashboard<'_> {
         self.state.status = state::clean(msg);
         self.state.push_line(msg);
     }
-    fn start_capture(&mut self, kind: CaptureKind) -> Result<(), String> {
-        self.capture = Some(Capture::start(self.path, kind)?);
+    fn start_capture(
+        &mut self,
+        kind: CaptureKind,
+        binary: &crate::update_runtime::RunningBinary,
+    ) -> Result<(), String> {
+        if binary.replaced() {
+            self.deferred_capture = Some(kind);
+            return Ok(());
+        }
+        self.capture = Some(Capture::start(
+            self.path,
+            kind,
+            binary.generation().as_deref(),
+        )?);
         self.capture_kind = Some(kind);
         Ok(())
     }
@@ -254,7 +267,7 @@ impl Dashboard<'_> {
         Ok(())
     }
 
-    fn poll_probe(&mut self) -> bool {
+    fn poll_probe(&mut self, binary: &crate::update_runtime::RunningBinary) -> bool {
         let Some(done) = self.pending.as_mut().and_then(Pending::poll) else {
             return false;
         };
@@ -277,8 +290,8 @@ impl Dashboard<'_> {
                     if let Some(message) = value.as_str() {
                         self.message(message);
                     }
-                    self.start_capture(kind)?;
-                    if daemon {
+                    self.start_capture(kind, binary)?;
+                    if daemon && self.deferred_capture.is_none() {
                         self.refresh(false)?;
                     }
                 }
@@ -377,6 +390,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         state: State::default(),
         capture: None,
         capture_kind: None,
+        deferred_capture: None,
         pending: None,
         onboard: false,
     };
@@ -393,7 +407,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         _ => None,
     };
     if let Some(kind) = resume {
-        if let Err(e) = app.start_capture(kind) {
+        if let Err(e) = app.start_capture(kind, &binary) {
             app.message(&e);
         } else {
             app.state.tab = ActiveTab::Stream;
@@ -401,32 +415,37 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     }
     let mut draw = true;
     let mut last_hb_poll = std::time::Instant::now();
+    let mut resume_after_update = None;
     while !shutdown_requested() {
-        if binary.ready_replacement() && app.pending.is_none() {
-            let mode = match app.capture_kind {
-                Some(CaptureKind::Watch) => Some("watch"),
-                Some(CaptureKind::Logs) => Some("logs"),
-                _ => None,
-            };
-            // A managed watch exits at its safe boundary rather than
-            // re-executing and beginning another review under the old TUI.
-            while !matches!(app.capture_kind, None | Some(CaptureKind::Logs))
-                && !shutdown_requested()
-                && binary.ready_replacement()
+        draw |= app.poll_probe(&binary);
+        if binary.replaced() {
+            resume_after_update = app
+                .deferred_capture
+                .or(app.capture_kind)
+                .or(resume_after_update);
+            if binary.ready_replacement()
+                && app.pending.is_none()
+                && matches!(app.capture_kind, None | Some(CaptureKind::Logs))
             {
-                app.poll();
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if shutdown_requested() {
-                break;
-            }
-            if binary.ready_replacement() {
+                let mode = match resume_after_update {
+                    Some(CaptureKind::Watch) => Some("watch"),
+                    Some(CaptureKind::Logs) => Some("logs"),
+                    _ => None,
+                };
                 drop(app);
                 screen.leave().map_err(err)?;
                 return binary.relaunch(mode);
             }
+        } else {
+            resume_after_update = None;
+            if let Some(kind) = app.deferred_capture.take()
+                && let Err(e) = app.start_capture(kind, &binary)
+            {
+                app.message(&e);
+            }
         }
-        draw |= app.poll_probe();
+        // Managed watch exits at its safe boundary. Keep polling events and
+        // rendering while it drains; never wait synchronously inside the UI.
         draw |= app.poll();
         if last_hb_poll.elapsed() >= Duration::from_secs(2) {
             app.reload_heartbeat_and_logs();
@@ -474,6 +493,8 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Action::Quit => break,
             Action::Stop => {
                 app.capture_kind = None;
+                app.deferred_capture = None;
+                resume_after_update = None;
                 let running = app.capture.take().is_some();
                 if app.pending.take().is_some() || running {
                     app.message("스트림을 중단했습니다.");

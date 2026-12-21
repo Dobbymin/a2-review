@@ -22,16 +22,17 @@ root=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-"$HOME/.cargo"}}
 [[ "$root" == /* ]] || die 'The Cargo install root must be absolute.'
 bindir=$root/bin
 destination=$bindir/a2review
-current=$(command -v a2review || true)
-[[ -z "$current" || "$current" -ef "$destination" ]] ||
-  die 'The a2review on PATH is not in this Cargo bin directory; nothing was changed.'
-[[ ! -L "$bindir" && ! -L "$destination" ]] || die 'Refusing a symbolic-link installation.'
-[[ ! -e "$bindir/.a2review-running.lock" && ! -L "$bindir/.a2review-running.lock" ]] ||
-  die 'This install is already managed. Use a2review update instead.'
-if [[ -e "$destination" ]]; then
-  [[ -f "$destination" && -O "$destination" && -x "$destination" ]] ||
-    die 'The existing binary is not an executable regular file owned by this user.'
-fi
+validate_destination() {
+  local current
+  current=$(command -v a2review || true)
+  [[ -z "$current" || "$current" == "$destination" ]] ||
+    die 'The a2review on PATH is not at this Cargo bin path. Set CARGO_INSTALL_ROOT to the existing installation root.'
+  [[ ! -L "$bindir" && ! -L "$destination" ]] || die 'Refusing a symbolic-link installation.'
+  if [[ -e "$destination" ]]; then
+    [[ -f "$destination" && -O "$destination" && -x "$destination" ]] ||
+      die 'The existing binary is not an executable regular file owned by this user.'
+  fi
+}
 
 require_idle() {
   local status
@@ -66,7 +67,47 @@ require_idle() {
   fi
 }
 
+validate_destination
 require_idle
+mkdir -p "$bindir"
+[[ -d "$bindir" && -O "$bindir" && ! -L "$bindir" && -w "$bindir" ]] ||
+  die 'The Cargo bin directory is not writable and owned by this user.'
+case "$target" in
+  *-apple-darwin) mode=$(stat -f %Lp "$bindir") ;;
+  *-linux-gnu) mode=$(stat -c %a "$bindir") ;;
+esac
+[[ "$mode" =~ ^[0-7]{3,4}$ && "$bindir" == "$(cd -- "$bindir" && pwd -P)" ]] &&
+  (( (8#$mode & 022) == 0 )) ||
+  die 'The Cargo bin directory must be a canonical path without group or public write permission.'
+lock=$bindir/.a2review-install.lock
+mkdir "$lock" || die 'Another installation is running or has not been cleaned up.'
+work=
+installing=false
+restore=false
+had_binary=false
+cleanup() {
+  local result=$?
+  trap - EXIT
+  if "$restore"; then
+    if "$had_binary"; then
+      if ! mv -f "$work/previous" "$destination"; then
+        printf 'Could not restore the previous binary. Backup: %s/previous\n' "$work" >&2
+        exit 1
+      fi
+    else
+      rm -f "$destination"
+    fi
+  fi
+  if [[ -n "$work" ]]; then rm -rf "$work"; fi
+  if "$installing"; then rmdir "$lock/installing"; fi
+  rmdir "$lock"
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$lock/installing" || die 'Cannot mark this initial installation as in progress.'
+installing=true
+validate_destination
 asset=a2review-$target
 map=$(GH_PROMPT_DISABLED=1 gh api --hostname github.com "repos/$repo/releases/latest" --jq '
   select(.draft == false and .prerelease == false) |
@@ -98,40 +139,6 @@ if [[ -f "$destination" ]]; then
   done
 fi
 
-mkdir -p "$bindir"
-[[ -d "$bindir" && -O "$bindir" && ! -L "$bindir" && -w "$bindir" ]] ||
-  die 'The Cargo bin directory is not writable and owned by this user.'
-case "$target" in
-  *-apple-darwin) mode=$(stat -f %Lp "$bindir") ;;
-  *-linux-gnu) mode=$(stat -c %a "$bindir") ;;
-esac
-[[ "$mode" =~ ^[0-7]{3,4}$ && "$bindir" == "$(cd -- "$bindir" && pwd -P)" ]] &&
-  (( (8#$mode & 022) == 0 )) ||
-  die 'The Cargo bin directory must be a canonical path without group or public write permission.'
-lock=$bindir/.a2review-install.lock
-mkdir "$lock" || die 'Another installation is running or has not been cleaned up.'
-work=
-restore=false
-had_binary=false
-cleanup() {
-  local result=$?
-  trap - EXIT
-  if "$restore"; then
-    if "$had_binary"; then
-      if ! mv -f "$work/previous" "$destination"; then
-        printf 'Could not restore the previous binary. Backup: %s/previous\n' "$work" >&2
-        exit 1
-      fi
-    else
-      rm -f "$destination"
-    fi
-  fi
-  if [[ -n "$work" ]]; then rm -rf "$work"; fi
-  rmdir "$lock"
-  exit "$result"
-}
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
 work=$(mktemp -d "$bindir/.a2review-install.XXXXXXXX")
 [[ -d "$work" ]] || die 'Cannot stage files beside the installed binary.'
 GH_PROMPT_DISABLED=1 gh release download --repo "github.com/$repo" "$tag" \
@@ -151,18 +158,17 @@ digest=$(hash "$work/$asset") || die 'Cannot hash the binary.'
 [[ "${digest%% *}" == "$expected" && "sha256:$expected" == "$binary_digest" ]] ||
   die 'Binary digest mismatch.'
 chmod 755 "$work/$asset"
-[[ "$("$work/$asset" --version)" == "a2review ${tag#v}" ]] ||
+version=$("$work/$asset" --version) && [[ "$version" == "a2review ${tag#v}" ]] ||
   die 'The staged binary failed its version check.'
 require_idle
-[[ ! -L "$destination" ]] || die 'The destination became a symbolic link.'
+validate_destination
 if [[ -e "$destination" ]]; then
-  [[ -f "$destination" && -O "$destination" && -x "$destination" ]] || die 'The installation changed during migration.'
   cp -p "$destination" "$work/previous"
   had_binary=true
 fi
 restore=true
 mv -f "$work/$asset" "$destination"
-[[ "$("$destination" --version)" == "a2review ${tag#v}" ]] ||
+version=$("$destination" --version) && [[ "$version" == "a2review ${tag#v}" ]] ||
   die 'The installed binary failed its version check. Restoring previous state.'
 restore=false
 printf 'Installed a2review %s at %s\nUse a2review update for future updates.\n' "${tag#v}" "$destination"
