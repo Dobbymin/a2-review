@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2review-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "a2review-core",
  "chrono",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "a2review-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "libc",
