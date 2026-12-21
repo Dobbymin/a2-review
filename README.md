@@ -81,7 +81,7 @@ Running `a2review` in an interactive terminal launches the fullscreen dashboard:
 - Use `a2review --plain` for the line-oriented menu (also used automatically for redirected streams, CI, and `TERM=dumb`).
 - `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.
 - `a2review --json` is shorthand for `a2review status --json`.
-- **Interrupt behavior (macOS/Linux):** `Ctrl+C` stops foreground work or detaches from a background log stream — **detaching does not stop the installed daemon**. Use **Daemon Stop** or `a2review daemon uninstall` to stop and unregister it.
+- **Interrupt behavior (macOS/Linux):** `Ctrl+C` stops foreground work or detaches from a background log stream. **Detaching does not stop the installed daemon.** Use **Daemon Stop** or `a2review daemon uninstall` to stop and unregister it.
 
 ### 3. Authentication & Repository Management
 
