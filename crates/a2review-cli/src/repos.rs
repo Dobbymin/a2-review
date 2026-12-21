@@ -5,8 +5,9 @@ use a2review_core::config::{
 use a2review_core::github::GhClient;
 use a2review_core::model::ContextMode;
 use clap::{Subcommand, ValueEnum};
-use dialoguer::{Confirm, Input, MultiSelect, Select};
+use dialoguer::{Confirm, Input, MultiSelect, Select, console::Term};
 use std::fmt::Display;
+use std::io;
 use std::path::{Path, PathBuf};
 
 const ENABLE_NOTICE: &str = "A running daemon can review newly enabled repositories on its next poll, share PR diffs with configured reviewers, and post reviews to GitHub.";
@@ -55,14 +56,43 @@ fn load_repos(path: &Path) -> Result<Vec<RepoConfig>, String> {
         .map_or_else(Vec::new, |cfg| cfg.repos))
 }
 
+/// Treat terminal cancellation as Back, and distinguish a non-TTY from a
+/// prompt that actually failed. Some dialoguer prompts hide the cursor before
+/// reading a key and return early on I/O errors without showing it again.
+fn prompt_result<T>(
+    result: dialoguer::Result<Option<T>>,
+    action: &str,
+) -> Result<Option<T>, String> {
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let error = io::Error::from(error);
+    let term = Term::stderr();
+    if term.is_term() {
+        let _ = term.show_cursor();
+        let _ = term.flush();
+    }
+    match error.kind() {
+        io::ErrorKind::Interrupted => Ok(None),
+        io::ErrorKind::NotConnected => Err(
+            "Repository prompts need an interactive terminal; see `a2review repo --help` for direct commands."
+                .into(),
+        ),
+        _ => Err(format!("Could not {action}: {error}")),
+    }
+}
+
 fn choose<T: Display>(prompt: &str, items: &[T]) -> Result<Option<usize>, String> {
-    Select::new()
-        .with_prompt(prompt)
-        .items(items)
-        .max_length(12)
-        .default(0)
-        .interact_opt()
-        .map_err(|e| format!("Repository picker needs an interactive terminal: {e}"))
+    prompt_result(
+        Select::new()
+            .with_prompt(prompt)
+            .items(items)
+            .max_length(12)
+            .default(0)
+            .interact_opt(),
+        "read repository selection",
+    )
 }
 
 fn repo_state(repo: &RepoConfig) -> &'static str {
@@ -190,7 +220,7 @@ fn filter_repos(discovered: &[String], connected: &[RepoConfig], keyword: &str) 
 }
 
 fn manual_repo() -> Result<Option<String>, String> {
-    let value = Input::<String>::new()
+    let input = Input::<String>::new()
         .with_prompt("owner/repo (Enter to cancel)")
         .allow_empty(true)
         .validate_with(|value: &String| {
@@ -199,9 +229,11 @@ fn manual_repo() -> Result<Option<String>, String> {
             } else {
                 Err("Use owner/repo, not a URL.")
             }
-        })
-        .interact_text()
-        .map_err(|e| e.to_string())?;
+        });
+    let Some(value) = prompt_result(input.interact_text().map(Some), "read repository name")?
+    else {
+        return Ok(None);
+    };
     let slug = value.trim();
     Ok((!slug.is_empty()).then(|| slug.to_owned()))
 }
@@ -215,11 +247,13 @@ fn discover_repos(discovered: &[String], connected: &[RepoConfig]) -> Result<Vec
     }
 
     loop {
-        let keyword = Input::<String>::new()
+        let input = Input::<String>::new()
             .with_prompt("Repository keyword (Enter for all)")
-            .allow_empty(true)
-            .interact_text()
-            .map_err(|e| e.to_string())?;
+            .allow_empty(true);
+        let Some(keyword) = prompt_result(input.interact_text().map(Some), "read search keyword")?
+        else {
+            return Ok(Vec::new());
+        };
         let candidates = filter_repos(discovered, connected, &keyword);
         if candidates.is_empty() {
             println!("No matching repositories.");
@@ -228,13 +262,12 @@ fn discover_repos(discovered: &[String], connected: &[RepoConfig]) -> Result<Vec
             }
             return Ok(Vec::new());
         }
-        let selected = MultiSelect::new()
+        let picker = MultiSelect::new()
             .with_prompt("↑/↓ navigate · Space select · Enter add · Esc back")
             .items(&candidates)
-            .max_length(12)
-            .interact_opt()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
+            .max_length(12);
+        let selected =
+            prompt_result(picker.interact_opt(), "read repository selection")?.unwrap_or_default();
         return Ok(selected
             .into_iter()
             .map(|index| candidates[index].clone())
@@ -287,17 +320,20 @@ pub(crate) fn add_interactively(path: &Path, gh: &GhClient) -> Result<(), String
     }
 }
 
+fn checkout_path(entered: &str) -> Option<PathBuf> {
+    let trimmed = entered.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
 fn edit_context(path: &Path, repo: &RepoConfig) -> Result<(), String> {
     // Start at the current mode so pressing Enter doesn't expand access.
-    let Some(index) = Select::new()
+    let picker = Select::new()
         .with_prompt(format!("Review context for {}", repo.repo))
         .items(["diff-only", "worktree-readonly"])
         .default(usize::from(
             repo.context_mode == ContextMode::WorktreeReadonly,
-        ))
-        .interact_opt()
-        .map_err(|e| e.to_string())?
-    else {
+        ));
+    let Some(index) = prompt_result(picker.interact_opt(), "read review context")? else {
         return Ok(());
     };
 
@@ -309,11 +345,14 @@ fn edit_context(path: &Path, repo: &RepoConfig) -> Result<(), String> {
             Some(existing) => input.with_initial_text(existing.to_owned()),
             None => input,
         };
-        let entered = input.interact().map_err(|e| e.to_string())?;
-        if entered.trim().is_empty() {
+        let Some(entered) = prompt_result(input.interact_text().map(Some), "read checkout path")?
+        else {
             return Ok(());
-        }
-        (ContextMode::WorktreeReadonly, Some(PathBuf::from(entered)))
+        };
+        let Some(local_path) = checkout_path(&entered) else {
+            return Ok(());
+        };
+        (ContextMode::WorktreeReadonly, Some(local_path))
     } else {
         (ContextMode::DiffOnly, None)
     };
@@ -376,26 +415,20 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
     let repo = &repos[index];
     match action {
         1 => {
-            if Confirm::new()
+            let confirm = Confirm::new()
                 .with_prompt(format!("Remove {} from A2Review?", repo.repo))
-                .default(false)
-                .interact_opt()
-                .map_err(|e| e.to_string())?
-                == Some(true)
-            {
+                .default(false);
+            if prompt_result(confirm.interact_opt(), "confirm repository removal")? == Some(true) {
                 remove(path, &repo.repo)?;
             }
         }
         2 if repo.enabled => change_enabled(path, &repo.repo, false)?,
         2 => {
             println!("{ENABLE_NOTICE}");
-            if Confirm::new()
+            let confirm = Confirm::new()
                 .with_prompt(format!("Enable reviews for {}?", repo.repo))
-                .default(false)
-                .interact_opt()
-                .map_err(|e| e.to_string())?
-                == Some(true)
-            {
+                .default(false);
+            if prompt_result(confirm.interact_opt(), "confirm review activation")? == Some(true) {
                 change_enabled(path, &repo.repo, true)?;
             }
         }
@@ -408,6 +441,37 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_prompt_cancels_and_other_errors_remain_actionable() {
+        let selection = |kind| {
+            prompt_result::<usize>(Err(io::Error::new(kind, "fixture").into()), "select a repo")
+        };
+        assert_eq!(selection(io::ErrorKind::Interrupted).unwrap(), None);
+        assert!(
+            selection(io::ErrorKind::NotConnected)
+                .unwrap_err()
+                .contains("interactive terminal")
+        );
+        assert_eq!(
+            selection(io::ErrorKind::BrokenPipe).unwrap_err(),
+            "Could not select a repo: fixture"
+        );
+        assert_eq!(
+            prompt_result(Ok(Some(1)), "select a repo").unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn checkout_paths_trim_only_surrounding_whitespace() {
+        assert_eq!(checkout_path("  \t "), None);
+        assert_eq!(
+            checkout_path("  /home/demo/local checkout/프로젝트  "),
+            Some(PathBuf::from("/home/demo/local checkout/프로젝트"))
+        );
+        assert_eq!(checkout_path(" ~/code "), Some(PathBuf::from("~/code")));
+    }
 
     #[test]
     fn discovery_filters_in_original_order_and_excludes_connected_repos_case_insensitively() {

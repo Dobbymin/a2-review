@@ -82,8 +82,14 @@ a2review daemon status
 a2review verify 42
 ```
 
+Foreground watch reloads the config between polls. Disabling or removing a
+repository applies to the next poll, not a review already underway. If the
+config becomes missing or invalid, watch stops rather than reusing old settings.
+
 In the macOS/Linux interactive dashboard, Ctrl+C stops foreground work or detaches the
-background log stream; **detaching does not stop the daemon**. Choose
+background log stream; **detaching does not stop the daemon**. A hangup or
+termination signal closes the application and its foreground subprocesses,
+not the installed daemon. Choose
 **Daemon Stop (5)** to stop and unregister it. Interrupting an in-progress
 worktree review can leave its detached checkout in the cache until the next
 review of that PR. A comment already delivered to GitHub is not undone. On other platforms,

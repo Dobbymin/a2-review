@@ -4,9 +4,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -36,6 +36,7 @@ case "$*" in
     printf '%s\n' '[[{"full_name":"fixture-org/pick-alpha"},{"full_name":"fixture-org/no-match"}],[{"full_name":"fixture-user/pick-beta"}]]'
     ;;
   'pr list '*)
+    printf '%s\n' "$PPID" > "$WATCH_PID"
     printf '%s\n' '[]'
     ;;
   *)
@@ -47,6 +48,10 @@ esac
 
 const LAUNCHCTL: &str = r#"#!/bin/sh
 printf 'launchctl %s\n' "$*" >> "$CALLS"
+if [ "$LC_ALL" != C ] || [ -t 0 ]; then
+  printf '%s\n' 'launchctl fixture: expected C locale and no terminal stdin' >&2
+  exit 92
+fi
 case "$1" in
   print)
     if [ -f "$DAEMON_STATE" ]; then
@@ -74,6 +79,10 @@ esac
 
 const SYSTEMCTL: &str = r#"#!/bin/sh
 printf 'systemctl %s\n' "$*" >> "$CALLS"
+if [ "$LC_ALL" != C ] || [ -t 0 ]; then
+  printf '%s\n' 'systemctl fixture: expected C locale and no terminal stdin' >&2
+  exit 92
+fi
 case "$2" in
   show)
     if [ -f "$DAEMON_STATE" ]; then
@@ -179,11 +188,12 @@ impl Fixture {
             .env("TMPDIR", &self.temp)
             .env("PATH", self.temp.join("bin"))
             .env("TERM", "xterm")
-            .env("LC_ALL", "C")
+            .env("LC_ALL", "POSIX")
             .env("CALLS", self.temp.join("calls"))
             .env("AUTH_STATE", self.temp.join("auth"))
             .env("DAEMON_STATE", self.temp.join("daemon"))
-            .env("STREAM_PID", self.temp.join("stream-pid"));
+            .env("STREAM_PID", self.temp.join("stream-pid"))
+            .env("WATCH_PID", self.temp.join("watch-pid"));
         cmd
     }
 
@@ -399,6 +409,7 @@ struct Terminal {
     child: Child,
     buffer: Vec<u8>,
     cursor: usize,
+    owned_group: Option<libc::pid_t>,
 }
 
 impl Terminal {
@@ -461,6 +472,7 @@ impl Terminal {
             child: cmd.spawn().unwrap(),
             buffer: Vec::new(),
             cursor: 0,
+            owned_group: None,
         }
     }
 
@@ -504,28 +516,62 @@ impl Terminal {
         }
     }
 
-    fn quit(mut self) {
-        self.send(b"q\n");
-        let deadline = Instant::now() + Duration::from_secs(10);
+    fn pid(&self) -> libc::pid_t {
+        self.child.id().try_into().unwrap()
+    }
+
+    fn observe_owned_group(&mut self, path: &std::path::Path) -> libc::pid_t {
+        let pid = fs::read_to_string(path).unwrap().trim().parse().unwrap();
+        assert!(pid > 0 && pid != self.pid());
+        // SAFETY: only queries the process reported by the owned fixture.
+        assert_eq!(unsafe { libc::getsid(pid) }, self.pid());
+        // SAFETY: its independently launched process group must match its PID.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        self.owned_group = Some(pid);
+        pid
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: sends a signal to the exact positive PID spawned by this test.
+        assert_eq!(unsafe { libc::kill(self.pid(), signal) }, 0);
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             // macOS can hold the PTY session leader in exit until its output is drained.
             self.drain();
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "a2review exit: {status}");
-                return;
+                self.drain();
+                return status;
             }
             assert!(
                 Instant::now() < deadline,
-                "terminal did not exit on q:\n{}",
+                "terminal did not exit:\n{}",
                 String::from_utf8_lossy(&self.buffer)
             );
             thread::sleep(Duration::from_millis(10));
         }
     }
+
+    fn quit(mut self) {
+        self.send(b"q\n");
+        let status = self.wait_exit();
+        assert!(status.success(), "a2review exit: {status}");
+    }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        if let Some(pid) = self.owned_group {
+            // SAFETY: clean up on test failure only if the group is still in the
+            // isolated session created for this fixture, never the test's session.
+            unsafe {
+                if libc::getsid(pid) == self.pid() && libc::getpgid(pid) == pid {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+        }
         drop(self.master.take()); // unblocks a Darwin PTY exit even on assertion failures
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -609,8 +655,20 @@ fn interactive_repository_context_toggle_and_removal_return_to_menu() {
     let checkout = f.temp.join("local checkout");
     fs::create_dir(&checkout).unwrap();
 
+    let original = fs::read_to_string(f.config()).unwrap();
     let mut terminal = Terminal::start(f.command());
     terminal.wait_for("선택: ");
+    terminal.send(b"6\r");
+    terminal.wait_for("Change review context");
+    terminal.send(b"\x03");
+    let returned = terminal.wait_for("선택: ");
+    assert!(!returned.contains("오류:"), "{returned}");
+    assert!(
+        returned.contains("\x1b[?25h"),
+        "cursor not restored: {returned:?}"
+    );
+    assert_eq!(fs::read_to_string(f.config()).unwrap(), original);
+
     terminal.send(b"6\r");
     terminal.wait_for("Change review context");
     terminal.send(b"\x1b[B\x1b[B\x1b[B\r");
@@ -619,8 +677,7 @@ fn interactive_repository_context_toggle_and_removal_return_to_menu() {
     terminal.wait_for("worktree-readonly");
     terminal.send(b"\x1b[B\r");
     terminal.wait_for("Local checkout path");
-    terminal.send(checkout.to_str().unwrap().as_bytes());
-    terminal.send(b"\r");
+    terminal.send(format!("  {}  \r", checkout.display()).as_bytes());
     terminal.wait_for("선택: ");
     let cfg = a2review_core::config::Config::load(&f.config()).unwrap();
     assert_eq!(
@@ -649,4 +706,119 @@ fn interactive_repository_context_toggle_and_removal_return_to_menu() {
     terminal.quit();
     let cfg = a2review_core::config::Config::load(&f.config()).unwrap();
     assert!(cfg.repos.is_empty());
+}
+
+#[test]
+fn termination_cleans_owned_streams_without_stopping_daemon() {
+    for (signal, option, ready, pid_path) in [
+        (
+            libc::SIGTERM,
+            b"1\r",
+            "fixture-user/menu: 0 open PR(s)",
+            "watch-pid",
+        ),
+        (
+            libc::SIGHUP,
+            b"2\r",
+            "fixture daemon stream is open",
+            "stream-pid",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.menu_config();
+        fs::write(f.temp.join("daemon"), "already active\n").unwrap();
+        let mut terminal = Terminal::start(f.command());
+        terminal.wait_for("선택: ");
+        terminal.send(option);
+        terminal.wait_for(ready);
+        let owned_pid = terminal.observe_owned_group(&f.temp.join(pid_path));
+        let before = f.calls();
+
+        terminal.signal(signal);
+        let status = terminal.wait_exit();
+        assert!(
+            status.signal() == Some(signal) || status.code() == Some(128 + signal),
+            "signal {signal}: {status}",
+        );
+        // SAFETY: signal 0 checks only the exact, previously observed fixture PID.
+        assert_eq!(unsafe { libc::kill(owned_pid, 0) }, -1, "stream survived");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(
+            fs::read_to_string(f.temp.join("daemon")).unwrap(),
+            "already active\n"
+        );
+        assert_eq!(
+            f.calls(),
+            before,
+            "terminating the UI invoked another command"
+        );
+    }
+}
+
+#[test]
+fn watch_reloads_repo_edits_and_exits_without_using_stale_config() {
+    let f = Fixture::new();
+    let missing_config = f.temp.join("another.toml");
+    let missing_calls = f.temp.join("another-calls");
+    // Give the two watchers separate state/lock paths so both can poll concurrently.
+    fs::write(
+        &missing_config,
+        "state_dir = 'another-state'\n[[repos]]\nrepo = 'fixture-user/another'\n",
+    )
+    .unwrap();
+    fs::write(
+        f.config(),
+        concat!(
+            "[[repos]]\nrepo = 'fixture-user/disable'\n",
+            "[[repos]]\nrepo = 'fixture-user/remove'\n",
+            "[[repos]]\nrepo = 'fixture-user/keep'\n",
+        ),
+    )
+    .unwrap();
+
+    let mut direct = f.command();
+    direct.args(["watch", "--dry-run", "--interval", "5"]);
+    let mut alternate = f.command_for_default_path();
+    alternate
+        .env("CALLS", &missing_calls)
+        .env("WATCH_PID", f.temp.join("another-watch-pid"))
+        .arg("--config")
+        .arg(&missing_config)
+        .args(["watch", "--dry-run", "--interval", "5"]);
+    let mut direct = Terminal::start(direct);
+    let mut alternate = Terminal::start(alternate);
+
+    direct.wait_for("fixture-user/keep: 0 open PR(s)");
+    alternate.wait_for("fixture-user/another: 0 open PR(s)");
+    f.ok(&["repo", "disable", "fixture-user/disable"]);
+    f.ok(&["repo", "remove", "fixture-user/remove"]);
+    fs::remove_file(missing_config).unwrap();
+
+    direct.wait_for("fixture-user/keep: 0 open PR(s)");
+    let at_second_tick = f.calls();
+    for (repo, expected_count) in [("disable", 1), ("remove", 1), ("keep", 2)] {
+        assert_eq!(
+            at_second_tick
+                .matches(&format!("gh pr list --repo fixture-user/{repo} "))
+                .count(),
+            expected_count,
+            "{at_second_tick}",
+        );
+    }
+    fs::write(f.config(), "repos = [\n").unwrap();
+    for (terminal, expected) in [
+        (&mut direct, "failed to parse"),
+        (&mut alternate, "failed to read"),
+    ] {
+        assert_eq!(terminal.wait_exit().code(), Some(1));
+        let trace = String::from_utf8_lossy(&terminal.buffer);
+        assert!(trace.contains(expected), "missing {expected:?} in {trace}");
+    }
+    assert_eq!(f.calls(), at_second_tick, "poll ran with malformed config");
+    let calls = fs::read_to_string(missing_calls).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "poll ran with deleted config: {calls}"
+    );
 }

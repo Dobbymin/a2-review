@@ -121,10 +121,10 @@ fn render_systemd_service(bin_path: &Path, config_path: &Path) -> Result<String>
     }
     let bin = systemd_path_body(bin);
     let config = systemd_path_body(daemon_path(config_path)?);
-    // Quote each path as a whole argument. The executable's ':' prefix
-    // disables environment interpolation (including '$' in either path).
+    // Quote each path and keep ':' outside the executable path. This
+    // prefix disables environment interpolation (including '$' in either path).
     Ok(format!(
-        "[Unit]\nDescription=A2Review cross-model PR reviewer\n\n[Service]\nType=oneshot\nExecStart=\":{bin}\" --config \"{config}\" watch --once\n"
+        "[Unit]\nDescription=A2Review cross-model PR reviewer\n\n[Service]\nType=oneshot\nExecStart=:\"{bin}\" --config \"{config}\" watch --once\n"
     ))
 }
 
@@ -139,18 +139,18 @@ pub fn install_daemon(bin_path: &Path, config_path: &Path, interval_secs: u64) -
         fs::create_dir_all(home_dir().join("Library").join("Logs"))?;
         fs::write(&plist_path, plist)?;
         let (domain, _) = launchd_scope()?;
-        let _ = Command::new("launchctl")
-            .args(["bootout", &domain])
-            .arg(&plist_path)
-            .output();
-        let boot = Command::new("launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plist_path)
-            .output()?;
+        let _ = manager_output(
+            Command::new("launchctl")
+                .args(["bootout", &domain])
+                .arg(&plist_path),
+        );
+        let boot = manager_output(
+            Command::new("launchctl")
+                .args(["bootstrap", &domain])
+                .arg(&plist_path),
+        )?;
         if !boot.status.success() {
-            return Err(A2ReviewError::Daemon(
-                String::from_utf8_lossy(&boot.stderr).trim().to_string(),
-            ));
+            return Err(manager_error("launchctl bootstrap", &boot));
         }
         Ok(format!(
             "Installed and loaded macOS LaunchAgent at {}",
@@ -166,17 +166,8 @@ pub fn install_daemon(bin_path: &Path, config_path: &Path, interval_secs: u64) -
         );
         fs::write(unit_dir.join("a2review.service"), service)?;
         fs::write(unit_dir.join("a2review.timer"), timer)?;
-        let _ = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
-        let en = Command::new("systemctl")
-            .args(["--user", "enable", "--now", "a2review.timer"])
-            .output()?;
-        if !en.status.success() {
-            return Err(A2ReviewError::Daemon(
-                String::from_utf8_lossy(&en.stderr).trim().to_string(),
-            ));
-        }
+        systemctl(&["daemon-reload"])?;
+        systemctl(&["enable", "--now", "a2review.timer"])?;
         Ok(format!(
             "Installed and enabled systemd user timer in {}",
             unit_dir.display()
@@ -484,7 +475,7 @@ mod tests {
         let config = Path::new(r#"/a2 projects/it's ${HOME}%path\with"quote".toml"#);
         let service = render_systemd_service(bin, config).unwrap();
         assert!(service.lines().any(|line| {
-            line == r#"ExecStart=":/opt/Test & Tools/a2review-$release%%" --config "/a2 projects/it's ${HOME}%%path\\with\"quote\".toml" watch --once"#
+            line == r#"ExecStart=:"/opt/Test & Tools/a2review-$release%%" --config "/a2 projects/it's ${HOME}%%path\\with\"quote\".toml" watch --once"#
         }));
 
         let plist = render_launchd_plist_with_env(

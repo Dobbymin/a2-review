@@ -2,16 +2,15 @@ mod menu;
 mod repos;
 mod stream;
 
-use a2review_core::config::{Config, default_config_path, default_config_toml};
+use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
 use a2review_core::engine::{poll_once_with_log, verify_pr};
 use a2review_core::github::GhClient;
 use a2review_core::store::StateStore;
 use chrono::Local;
 use clap::{Parser, Subcommand};
-use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -134,21 +133,23 @@ fn resolve_repo(cfg: &Config, repo_arg: Option<&str>) -> std::result::Result<Str
 }
 
 fn run_watch_loop(
-    cfg: &Config,
+    cfg_path: &Path,
     once: bool,
-    poll_secs: u64,
+    interval_override: Option<u64>,
     repo: Option<&str>,
     dry_run: bool,
     as_json: bool,
 ) -> std::result::Result<ExitCode, String> {
+    let load = || Config::load(cfg_path).map_err(|e| e.to_string());
+    let mut cfg = load()?;
     if once {
         let mut logger = |msg: &str| {
             if !as_json {
                 log_line(msg);
             }
         };
-        let reports =
-            poll_once_with_log(cfg, repo, None, dry_run, &mut logger).map_err(|e| e.to_string())?;
+        let reports = poll_once_with_log(&cfg, repo, None, dry_run, &mut logger)
+            .map_err(|e| e.to_string())?;
         if as_json {
             println!(
                 "{}",
@@ -158,17 +159,20 @@ fn run_watch_loop(
         return Ok(ExitCode::SUCCESS);
     }
 
+    let poll_interval = |cfg: &Config| interval_override.unwrap_or(cfg.poll_interval_secs).max(5);
     log_line(&format!(
         "Foreground watch started (interval={}s, dry_run={}) — Ctrl+C to stop",
-        poll_secs, dry_run
+        poll_interval(&cfg),
+        dry_run
     ));
     loop {
+        let poll_secs = poll_interval(&cfg);
         let mut logger = |msg: &str| {
             if !as_json {
                 log_line(msg);
             }
         };
-        match poll_once_with_log(cfg, repo, None, dry_run, &mut logger) {
+        match poll_once_with_log(&cfg, repo, None, dry_run, &mut logger) {
             Ok(reports) => {
                 if as_json {
                     println!(
@@ -182,6 +186,9 @@ fn run_watch_loop(
             Err(e) => log_line(&format!("poll error: {e}")),
         }
         thread::sleep(Duration::from_secs(poll_secs));
+        // Never reuse stale repository permissions for the next tick. An
+        // invalid, unreadable or deleted config stops the watch without polling.
+        cfg = load()?;
     }
 }
 
@@ -201,20 +208,8 @@ fn run() -> std::result::Result<ExitCode, String> {
             local_path,
             force,
         } => {
-            if cfg_path.exists() && !force {
-                return Err(format!(
-                    "{} already exists (pass --force to overwrite)",
-                    cfg_path.display()
-                ));
-            }
-            if let Some(parent) = cfg_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(
-                &cfg_path,
-                default_config_toml(repo.as_deref(), local_path.as_deref()),
-            )
-            .map_err(|e| e.to_string())?;
+            init_config(&cfg_path, repo.as_deref(), local_path.as_deref(), force)
+                .map_err(|e| e.to_string())?;
             println!("Created {}", cfg_path.display());
             Ok(ExitCode::SUCCESS)
         }
@@ -248,11 +243,7 @@ fn run() -> std::result::Result<ExitCode, String> {
             repo,
             dry_run,
             json,
-        } => {
-            let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;
-            let poll_secs = interval.unwrap_or(cfg.poll_interval_secs).max(5);
-            run_watch_loop(&cfg, once, poll_secs, repo.as_deref(), dry_run, json)
-        }
+        } => run_watch_loop(&cfg_path, once, interval, repo.as_deref(), dry_run, json),
         Commands::Daemon { action } => match action {
             DaemonAction::Install { interval } => {
                 let cfg = Config::load(&cfg_path).map_err(|e| e.to_string())?;

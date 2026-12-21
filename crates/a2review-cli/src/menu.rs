@@ -179,8 +179,7 @@ pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
         let result: Result<(), String> = match choice.as_str() {
             "q" | "Q" => break,
             "" => continue,
-            "1" => review_config(cfg.as_ref(), status.as_ref())
-                .and_then(|c| streams.watch(path, c.poll_interval_secs.max(5))),
+            "1" => review_config(cfg.as_ref(), status.as_ref()).and_then(|_| streams.watch(path)),
             "2" => (|| {
                 if daemon_is_active().map_err(|e| e.to_string())? {
                     log_line("이미 등록된 데몬의 로그를 표시합니다.");

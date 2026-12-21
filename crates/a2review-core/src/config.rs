@@ -295,31 +295,204 @@ fn file_error(path: &Path, action: &str, error: impl std::fmt::Display) -> A2Rev
     A2ReviewError::Config(format!("failed to {action} {}: {error}", path.display()))
 }
 
-struct ConfigEdit {
+// Lock a stable sidecar, not the config inode that is replaced by rename.
+struct ConfigWriteLock(fs::File);
+
+impl Drop for ConfigWriteLock {
+    fn drop(&mut self) {
+        // Do not unlink the sidecar: waiting writers may already have it open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn config_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn canonical_config_path(path: &Path, create: bool) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match target.canonicalize() {
+            Ok(path) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let parent = config_parent(&target);
+        match fs::read_link(&target) {
+            // Canonicalize both an existing file and a dangling symlink to a
+            // new file to the actual target, not the symlink itself.
+            Ok(link) => target = parent.join(link),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                let name = target.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "expected a config filename")
+                })?;
+                if create {
+                    fs::create_dir_all(parent)?;
+                }
+                return Ok(parent.canonicalize()?.join(name));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "too many config symlinks",
+    ))
+}
+
+struct ConfigWrite {
     path: PathBuf,
-    original: Option<String>,
+    original: Option<Vec<u8>>,
+    _lock: ConfigWriteLock,
+}
+
+impl ConfigWrite {
+    fn open(requested: &Path, create: bool) -> Result<Option<Self>> {
+        let path = match canonical_config_path(requested, create) {
+            Ok(path) => path,
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(file_error(requested, "resolve config target", e)),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| file_error(&path, "lock config", "expected a config filename"))?;
+        if name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".a2review-edit.lock")
+        {
+            return Err(file_error(&path, "lock config", "reserved lock filename"));
+        }
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(name);
+        lock_name.push(".a2review-edit.lock");
+        let lock_path = path.with_file_name(lock_name);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| file_error(&lock_path, "open lock", e))?;
+        file.lock().map_err(|e| file_error(&lock_path, "lock", e))?;
+        let lock = ConfigWriteLock(file);
+
+        // The target can appear while waiting for another writer. Re-resolve
+        // under the lock before trusting the target or reading its contents.
+        if canonical_config_path(requested, false)
+            .map_err(|e| file_error(requested, "recheck config target", e))?
+            != path
+        {
+            return Err(file_error(
+                requested,
+                "edit",
+                "config target changed; retry",
+            ));
+        }
+        let original = match fs::read(&path) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(file_error(&path, "read", e)),
+        };
+        Ok(Some(Self {
+            path,
+            original,
+            _lock: lock,
+        }))
+    }
+
+    fn required(path: &Path, create: bool) -> Result<Self> {
+        Self::open(path, create)?
+            .ok_or_else(|| file_error(path, "read", "configuration does not exist"))
+    }
+
+    fn persist(self, raw: &str) -> Result<()> {
+        let path = &self.path;
+        Config::parse(path, raw)?;
+        let mut temp = tempfile::NamedTempFile::new_in(config_parent(path))
+            .map_err(|e| file_error(path, "prepare update to", e))?;
+        temp.write_all(raw.as_bytes())
+            .map_err(|e| file_error(path, "write", e))?;
+        if self.original.is_some() {
+            let perms = fs::metadata(path)
+                .map_err(|e| file_error(path, "stat", e))?
+                .permissions();
+            temp.as_file()
+                .set_permissions(perms)
+                .map_err(|e| file_error(path, "preserve permissions for", e))?;
+        }
+        temp.as_file()
+            .sync_all()
+            .map_err(|e| file_error(path, "sync update to", e))?;
+        let committed = if let Some(original) = &self.original {
+            // Best effort for external (non-locking) editors. Official writers
+            // cannot change the file between this check and the rename.
+            let current = fs::read(path).map_err(|e| file_error(path, "reread", e))?;
+            if &current != original {
+                return Err(A2ReviewError::Config(format!(
+                    "{} changed while editing; retry with the latest configuration",
+                    path.display()
+                )));
+            }
+            temp.persist(path)
+        } else {
+            temp.persist_noclobber(path)
+        };
+        committed.map_err(|e| file_error(path, "save", e.error))?;
+        Ok(())
+    }
+}
+
+/// Write the init template using the same transaction as repository edits.
+pub fn init_config(
+    path: &Path,
+    repo: Option<&str>,
+    local_path: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    let file = ConfigWrite::required(path, true)?;
+    if file.original.is_some() && !force {
+        return Err(A2ReviewError::Config(format!(
+            "{} already exists (pass --force to overwrite)",
+            path.display()
+        )));
+    }
+    file.persist(&default_config_toml(repo, local_path))
+}
+
+struct ConfigEdit {
+    file: ConfigWrite,
     doc: DocumentMut,
 }
 
 impl ConfigEdit {
-    fn open(path: &Path, create: bool) -> Result<Self> {
-        // Edit the existing target of an intentionally symlinked config, not the link itself.
-        let (path, original) = match path.canonicalize() {
-            Ok(path) => {
-                let raw = fs::read_to_string(&path).map_err(|e| file_error(&path, "read", e))?;
-                (path, Some(raw))
-            }
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
-            Err(e) => return Err(file_error(path, "open", e)),
+    fn open(path: &Path, create: bool) -> Result<Option<Self>> {
+        let Some(file) = ConfigWrite::open(path, create)? else {
+            return Ok(None);
         };
-        let raw = original.as_deref().unwrap_or(DEFAULT_CONFIG);
-        Config::parse(&path, raw)?;
-        let doc = raw.parse().map_err(|e| file_error(&path, "parse", e))?;
-        Ok(Self {
-            path,
-            original,
-            doc,
-        })
+        let raw = if let Some(bytes) = &file.original {
+            std::str::from_utf8(bytes).map_err(|e| file_error(&file.path, "read", e))?
+        } else {
+            DEFAULT_CONFIG
+        };
+        Config::parse(&file.path, raw)?;
+        let doc = raw
+            .parse()
+            .map_err(|e| file_error(&file.path, "parse", e))?;
+        Ok(Some(Self { file, doc }))
+    }
+
+    fn required(path: &Path, create: bool) -> Result<Self> {
+        Self::open(path, create)?
+            .ok_or_else(|| file_error(path, "read", "configuration does not exist"))
     }
 
     fn repos(&mut self) -> Result<RepoTables<'_>> {
@@ -337,62 +510,26 @@ impl ConfigEdit {
     }
 
     fn persist(self) -> Result<()> {
-        let path = &self.path;
         let mut raw = self.doc.to_string();
-        if let Some(original) = &self.original {
-            // toml_edit emits LF separators. Match a consistently CRLF source, and
-            // do not introduce a final newline if the source had none.
-            if original.contains("\r\n")
+        if let Some(original) = &self.file.original {
+            // toml_edit emits LF separators. Match a consistently CRLF source,
+            // and do not introduce a final newline if the source had none.
+            if original.windows(2).any(|pair| pair == b"\r\n")
                 && original
-                    .as_bytes()
                     .windows(2)
                     .all(|pair| pair[1] != b'\n' || pair[0] == b'\r')
-                && !original.starts_with('\n')
+                && !original.starts_with(b"\n")
             {
                 raw = raw.replace("\r\n", "\n").replace('\n', "\r\n");
             }
-            if !original.ends_with('\n') && raw.ends_with('\n') {
+            if !original.ends_with(b"\n") && raw.ends_with('\n') {
                 raw.pop();
                 if raw.ends_with('\r') {
                     raw.pop();
                 }
             }
         }
-        Config::parse(path, &raw)?;
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(dir).map_err(|e| file_error(dir, "create", e))?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)
-            .map_err(|e| file_error(path, "prepare update to", e))?;
-        temp.write_all(raw.as_bytes())
-            .map_err(|e| file_error(path, "write", e))?;
-        if self.original.is_some() {
-            let perms = fs::metadata(path)
-                .map_err(|e| file_error(path, "stat", e))?
-                .permissions();
-            temp.as_file()
-                .set_permissions(perms)
-                .map_err(|e| file_error(path, "preserve permissions for", e))?;
-        }
-        temp.as_file()
-            .sync_all()
-            .map_err(|e| file_error(path, "sync update to", e))?;
-        let committed = if let Some(original) = &self.original {
-            let current = fs::read_to_string(path).map_err(|e| file_error(path, "reread", e))?;
-            if &current != original {
-                return Err(A2ReviewError::Config(format!(
-                    "{} changed while editing; retry with the latest configuration",
-                    path.display()
-                )));
-            }
-            temp.persist(path)
-        } else {
-            temp.persist_noclobber(path)
-        };
-        committed.map_err(|e| file_error(path, "save", e.error))?;
-        Ok(())
+        self.file.persist(&raw)
     }
 }
 
@@ -426,13 +563,11 @@ impl RepoTables<'_> {
         }
     }
 
-    fn find_unique(&self, slug: &str) -> Result<usize> {
+    fn find_unique(&self, slug: &str) -> Result<Option<usize>> {
         let mut indices = (0..self.len()).filter(|&i| self.matches(i, slug));
         match (indices.next(), indices.next()) {
-            (Some(index), None) => Ok(index),
-            (None, _) => Err(A2ReviewError::Config(format!(
-                "repository {slug} not found"
-            ))),
+            (Some(index), None) => Ok(Some(index)),
+            (None, _) => Ok(None),
             _ => Err(A2ReviewError::Config(format!(
                 "repository {slug} is configured more than once; resolve duplicates in config.toml"
             ))),
@@ -485,7 +620,7 @@ pub fn add_repos(path: &Path, repos: &[NewRepo<'_>]) -> Result<usize> {
     for repo in repos {
         repo.validate()?;
     }
-    let mut edit = ConfigEdit::open(path, true)?;
+    let mut edit = ConfigEdit::required(path, true)?;
     let mut tables = edit.repos()?;
     let mut added = 0;
     for repo in repos {
@@ -513,9 +648,13 @@ pub fn add_repos(path: &Path, repos: &[NewRepo<'_>]) -> Result<usize> {
 
 pub fn remove_repo(path: &Path, slug: &str) -> Result<bool> {
     validate_slug(slug)?;
-    let mut edit = ConfigEdit::open(path, false)?;
+    let Some(mut edit) = ConfigEdit::open(path, false)? else {
+        return Ok(false);
+    };
     let mut tables = edit.repos()?;
-    let index = tables.find_unique(slug)?;
+    let Some(index) = tables.find_unique(slug)? else {
+        return Ok(false);
+    };
     tables.remove(index);
     edit.persist()?;
     Ok(true)
@@ -527,9 +666,11 @@ fn update_repo(
     update: impl FnOnce(&mut dyn TableLike) -> bool,
 ) -> Result<bool> {
     validate_slug(slug)?;
-    let mut edit = ConfigEdit::open(path, false)?;
+    let mut edit = ConfigEdit::required(path, false)?;
     let mut tables = edit.repos()?;
-    let index = tables.find_unique(slug)?;
+    let index = tables
+        .find_unique(slug)?
+        .ok_or_else(|| A2ReviewError::Config(format!("repository {slug} not found")))?;
     let table = tables
         .get_mut(index)
         .ok_or_else(|| A2ReviewError::Config("repository must be a table".into()))?;
@@ -746,7 +887,8 @@ repo = 'Org/Two'
         let duplicate = "[[repos]]\nrepo = 'Owner/Name'\n[[repos]]\nrepo = 'owner/name'\n";
         fs::write(&path, duplicate).unwrap();
         assert!(set_repo_enabled(&path, "owner/name", false).is_err());
-        assert!(remove_repo(&path, "owner/missing").is_err());
+        assert!(!remove_repo(&path, "owner/missing").unwrap());
+        assert!(remove_repo(&path, "owner/name").is_err());
         assert!(
             set_repo_context(
                 &path,
@@ -762,14 +904,107 @@ repo = 'Org/Two'
     }
 
     #[test]
+    fn official_edits_serialize_and_keep_a_parallel_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init_config(&path, Some("owner/first"), None, false).unwrap();
+
+        let mut edit = ConfigEdit::required(&path, false).unwrap();
+        let mut tables = edit.repos().unwrap();
+        set_value(tables.get_mut(0).unwrap(), "enabled", Value::from(false));
+
+        // A second open file description can see that the stable sidecar is
+        // held while the first writer still owns a previously read snapshot.
+        let lock_path = dir.path().join(".config.toml.a2review-edit.lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        std::thread::scope(|scope| {
+            let (starting, ready) = std::sync::mpsc::channel();
+            let path = &path;
+            let worker = scope.spawn(move || {
+                starting.send(()).unwrap();
+                add_repos(path, &[diff_only("owner/second")]).unwrap()
+            });
+            ready.recv().unwrap();
+            edit.persist().unwrap();
+            assert_eq!(worker.join().unwrap(), 1);
+        });
+
+        let cfg = Config::load(&path).unwrap();
+        assert!(!cfg.repos[0].enabled);
+        assert_eq!(cfg.repos[1].repo, "owner/second");
+        assert!(lock_path.exists());
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_new_target_share_the_same_stable_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("target/config.toml");
+        let alias = dir.path().join("dotfiles/config-link.toml");
+        let alias_parent = alias.parent().unwrap();
+        fs::create_dir(alias_parent).unwrap();
+        std::os::unix::fs::symlink("../target/config.toml", &alias).unwrap();
+
+        let edit = ConfigEdit::required(&alias, true).unwrap();
+        assert_eq!(
+            edit.file.path,
+            destination
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join("config.toml")
+        );
+        let lock_path = destination.with_file_name(".config.toml.a2review-edit.lock");
+        let lock = fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        edit.persist().unwrap();
+
+        add_repos(&alias, &[diff_only("owner/second")]).unwrap();
+        assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+        assert!(
+            !alias
+                .with_file_name(".config-link.toml.a2review-edit.lock")
+                .exists()
+        );
+        assert_eq!(
+            Config::load(&destination).unwrap().repos[0].repo,
+            "owner/second"
+        );
+    }
+
+    #[test]
+    fn remove_missing_repo_is_a_noop_and_init_overwrites_only_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        assert!(!remove_repo(&path, "owner/missing").unwrap());
+        assert!(!path.exists());
+        init_config(&path, Some("owner/first"), None, false).unwrap();
+        let initial = fs::read(&path).unwrap();
+        assert!(!remove_repo(&path, "owner/missing").unwrap());
+        assert!(init_config(&path, Some("owner/second"), None, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), initial);
+        fs::write(&path, [0xff]).unwrap();
+        init_config(&path, Some("owner/second"), None, true).unwrap();
+        assert_eq!(Config::load(&path).unwrap().repos[0].repo, "owner/second");
+    }
+
+    #[test]
     fn save_refuses_config_created_or_changed_by_another_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let edit = ConfigEdit::open(&path, true).unwrap();
+        let edit = ConfigEdit::required(&path, true).unwrap();
         let recent = "# externally edited\n";
         fs::write(&path, recent).unwrap();
         assert!(edit.persist().is_err());
-        let edit = ConfigEdit::open(&path, false).unwrap();
+        let edit = ConfigEdit::required(&path, false).unwrap();
         let newer = "# more recent\n";
         fs::write(&path, newer).unwrap();
         assert!(edit.persist().is_err());

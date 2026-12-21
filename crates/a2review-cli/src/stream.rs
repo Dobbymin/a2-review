@@ -2,12 +2,13 @@ use std::path::Path;
 
 #[cfg(unix)]
 use std::{
-    io,
+    io, mem,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     process::{Child, Command, Stdio},
+    ptr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -24,7 +25,7 @@ impl Streams {
         {
             let interrupts = Arc::new(AtomicU64::new(0));
             let handler_counter = Arc::clone(&interrupts);
-            ctrlc::set_handler(move || {
+            register_interrupt(move || {
                 handler_counter.fetch_add(1, Ordering::Relaxed);
             })
             .map_err(|e| format!("could not register Ctrl+C handler: {e}"))?;
@@ -35,8 +36,8 @@ impl Streams {
     }
 
     #[cfg(unix)]
-    pub fn watch(&self, config: &Path, interval: u64) -> Result<(), String> {
-        self.run_watch(config, &["--interval", &interval.to_string()])
+    pub fn watch(&self, config: &Path) -> Result<(), String> {
+        self.run_watch(config, &[])
     }
 
     #[cfg(unix)]
@@ -51,6 +52,8 @@ impl Streams {
 
     #[cfg(unix)]
     fn run_watch(&self, config: &Path, args: &[&str]) -> Result<(), String> {
+        // Drop after the owned child group and its private temp files are gone.
+        let _signals = ShutdownSignals::install().map_err(|e| e.to_string())?;
         let generation = self.interrupts.load(Ordering::Relaxed);
         let bin = std::env::current_exe().map_err(|e| e.to_string())?;
         // If the child is interrupted inside an adapter, its prompt file need not
@@ -78,20 +81,19 @@ impl Streams {
     // Preserve the original foreground workflows elsewhere instead of disabling
     // one-shot, dry-run and watch on platforms without Unix process groups.
     #[cfg(not(unix))]
-    pub fn watch(&self, path: &Path, interval: u64) -> Result<(), String> {
-        let cfg = a2review_core::config::Config::load(path).map_err(|e| e.to_string())?;
-        crate::run_watch_loop(&cfg, false, interval, None, false, false).map(|_| ())
+    pub fn watch(&self, path: &Path) -> Result<(), String> {
+        crate::run_watch_loop(path, false, None, None, false, false).map(|_| ())
     }
 
     #[cfg(not(unix))]
     pub fn watch_once(&self, path: &Path, dry_run: bool) -> Result<(), String> {
-        let cfg = a2review_core::config::Config::load(path).map_err(|e| e.to_string())?;
-        crate::run_watch_loop(&cfg, true, cfg.poll_interval_secs, None, dry_run, false).map(|_| ())
+        crate::run_watch_loop(path, true, None, None, dry_run, false).map(|_| ())
     }
 
     pub fn daemon_logs(&self) -> Result<(), String> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            let _signals = ShutdownSignals::install().map_err(|e| e.to_string())?;
             let generation = self.interrupts.load(Ordering::Relaxed);
             #[cfg(target_os = "macos")]
             let command = {
@@ -137,8 +139,10 @@ impl Streams {
         description: &str,
         on_interrupt: &str,
     ) -> Result<(), String> {
-        if self.interrupts.load(Ordering::Relaxed) != generation {
-            println!("{on_interrupt}");
+        if let Some(reason) = stop_reason(&self.interrupts, generation, &SHUTDOWN_SIGNAL) {
+            if reason == StreamExit::Interrupted {
+                println!("{on_interrupt}");
+            }
             return Ok(());
         }
         // Only the menu's foreground process group receives the terminal's
@@ -149,14 +153,112 @@ impl Streams {
             .stdin(Stdio::null())
             .spawn()
             .map_err(|e| format!("could not start {description}: {e}"))?;
-        match wait_for_stream(child, &self.interrupts, generation)
+        match wait_for_stream(child, &self.interrupts, generation, &SHUTDOWN_SIGNAL)
             .map_err(|e| format!("{description}: {e}"))?
         {
-            StreamExit::Finished => Ok(()),
+            StreamExit::Finished | StreamExit::Shutdown => Ok(()),
             StreamExit::Interrupted => {
-                println!("{on_interrupt}");
+                if SHUTDOWN_SIGNAL.load(Ordering::Relaxed) == 0 {
+                    println!("{on_interrupt}");
+                }
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(unix)]
+const SHUTDOWN_SIGNALS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+
+#[cfg(unix)]
+static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn note_shutdown(signal: libc::c_int) {
+    // Lock-free, no I/O or allocation. Preserve the first termination reason.
+    let _ = SHUTDOWN_SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn register_interrupt(handler: impl FnMut() + Send + 'static) -> Result<(), String> {
+    // The ctrlc callback thread inherits its creator's mask. Keep TERM/HUP
+    // delivery on the menu thread, so no handler can still be running on the
+    // helper while the scope restores the dispositions and checks the flag.
+    // SAFETY: initialize a POSIX signal set; all pointers refer to live values.
+    let (set, mut previous) = unsafe {
+        let mut set: libc::sigset_t = mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in SHUTDOWN_SIGNALS {
+            libc::sigaddset(&mut set, signal);
+        }
+        (set, mem::zeroed())
+    };
+    let mask = |how, set, old| {
+        // SAFETY: callers pass valid initialized storage or a null old-set pointer.
+        let code = unsafe { libc::pthread_sigmask(how, set, old) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(code).to_string())
+        }
+    };
+    mask(libc::SIG_BLOCK, &set, &mut previous)?;
+    let result = ctrlc::set_handler(handler).map_err(|e| e.to_string());
+    mask(libc::SIG_SETMASK, &previous, ptr::null_mut())?;
+    result
+}
+
+#[cfg(unix)]
+struct ShutdownSignals {
+    previous: [Option<libc::sigaction>; SHUTDOWN_SIGNALS.len()],
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn install() -> io::Result<Self> {
+        SHUTDOWN_SIGNAL.store(0, Ordering::Relaxed);
+        let mut guard = Self {
+            previous: [None; SHUTDOWN_SIGNALS.len()],
+        };
+        for (slot, signal) in guard.previous.iter_mut().zip(SHUTDOWN_SIGNALS) {
+            // SAFETY: POSIX sigaction structure uses integer/function-pointer fields
+            // and a signal set. Initialize the mask and use writable old-action storage.
+            let previous = unsafe {
+                let mut action: libc::sigaction = mem::zeroed();
+                action.sa_sigaction = note_shutdown as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut previous = mem::zeroed();
+                if libc::sigaction(signal, &action, &mut previous) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                previous
+            };
+            *slot = Some(previous);
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShutdownSignals {
+    fn drop(&mut self) {
+        for (previous, signal) in self.previous.iter().zip(SHUTDOWN_SIGNALS).rev() {
+            if let Some(previous) = previous {
+                // SAFETY: the action was initialized by sigaction for this signal.
+                unsafe { libc::sigaction(signal, previous, ptr::null_mut()) };
+            }
+        }
+        let signal = SHUTDOWN_SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 {
+            // The caller has now reaped its child and removed private temporary
+            // files. Keep standard Unix exit status instead of returning to menu.
+            // SAFETY: the handler stores only the two installed POSIX signals.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
         }
     }
 }
@@ -166,6 +268,22 @@ impl Streams {
 enum StreamExit {
     Finished,
     Interrupted,
+    Shutdown,
+}
+
+#[cfg(unix)]
+fn stop_reason(
+    interrupts: &AtomicU64,
+    generation: u64,
+    shutdown_signal: &AtomicI32,
+) -> Option<StreamExit> {
+    if shutdown_signal.load(Ordering::Relaxed) != 0 {
+        Some(StreamExit::Shutdown)
+    } else if interrupts.load(Ordering::Relaxed) != generation {
+        Some(StreamExit::Interrupted)
+    } else {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -173,11 +291,12 @@ fn wait_for_stream(
     mut child: Child,
     interrupts: &AtomicU64,
     generation: u64,
+    shutdown_signal: &AtomicI32,
 ) -> io::Result<StreamExit> {
     loop {
-        if interrupts.load(Ordering::Relaxed) != generation {
+        if let Some(reason) = stop_reason(interrupts, generation, shutdown_signal) {
             stop_group(&mut child)?;
-            return Ok(StreamExit::Interrupted);
+            return Ok(reason);
         }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(StreamExit::Finished),
@@ -254,7 +373,7 @@ mod tests {
         let ready = rx.recv_timeout(Duration::from_secs(5));
         let interrupts = AtomicU64::new(2);
         assert_eq!(
-            wait_for_stream(child, &interrupts, 1).unwrap(),
+            wait_for_stream(child, &interrupts, 1, &AtomicI32::new(0)).unwrap(),
             StreamExit::Interrupted
         );
         assert_eq!(ready.unwrap().trim(), "ready");
@@ -271,8 +390,18 @@ mod tests {
             .spawn()
             .unwrap();
         assert_eq!(
-            wait_for_stream(child, &AtomicU64::new(1), 1).unwrap(),
+            wait_for_stream(child, &AtomicU64::new(1), 1, &AtomicI32::new(0)).unwrap(),
             StreamExit::Finished
         );
+    }
+
+    #[test]
+    fn term_or_hangup_takes_precedence_over_a_pending_ctrl_c() {
+        for signal in SHUTDOWN_SIGNALS {
+            assert_eq!(
+                stop_reason(&AtomicU64::new(2), 1, &AtomicI32::new(signal)),
+                Some(StreamExit::Shutdown)
+            );
+        }
     }
 }
