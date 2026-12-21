@@ -69,7 +69,7 @@ Running `a2review` in an interactive terminal launches the fullscreen dashboard:
 | Key / Input | Action |
 | --- | --- |
 | `1` / `2` / `3` | Switch panes: **1 Repos**, **2 Stream**, **3 Menu** |
-| `Enter` / `Space` (in Repos) | Enable / disable selected repository |
+| `Enter` / `Space` | Toggle the selected repository in **Repos**; run the selected action in **Menu** |
 | `j` / `k` or Arrow keys | Move / scroll |
 | `Ctrl-d` / `Ctrl-u` | Scroll 12 lines down / up |
 | `g` / `G` | Jump to top / bottom |
@@ -102,7 +102,7 @@ a2review repo enable owner/repo
 a2review repo remove owner/repo
 ```
 
-When **adding a new repo**, opt in to pinned local Git evidence as follows. For an existing repo choose **Repository management → Change review context**:
+When **adding a new repo**, opt in to pinned local Git evidence as follows. For an existing repo choose **저장소 관리 (Repository management) → Change review context**:
 
 ```bash
 a2review repo add owner/repo \

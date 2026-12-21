@@ -69,7 +69,7 @@ a2review --help
 | 키 / 입력 | 동작 |
 | --- | --- |
 | `1` / `2` / `3` | 탭 전환: **1 Repos**, **2 Stream**, **3 Menu** |
-| `Enter` / `Space` (Repos 탭) | 선택한 저장소 활성화 / 비활성화 |
+| `Enter` / `Space` | **Repos**에서 선택한 저장소 활성화·비활성화, **Menu**에서 선택한 항목 실행 |
 | `j` / `k` 또는 방향키 | 항목 이동 / 스크롤 |
 | `Ctrl-d` / `Ctrl-u` | 12줄 아래 / 위로 스크롤 |
 | `g` / `G` | 맨 위 / 맨 아래로 이동 |
@@ -102,7 +102,7 @@ a2review repo enable owner/repo
 a2review repo remove owner/repo
 ```
 
-**새 저장소를 추가할 때** 고정된 로컬 Git diff를 사용하려면 아래처럼 지정하세요. 기존 저장소는 **Repository management → Change review context**에서 바꿀 수 있습니다.
+**새 저장소를 추가할 때** 고정된 로컬 Git diff를 사용하려면 아래처럼 지정하세요. 기존 저장소는 **저장소 관리 → Change review context**에서 바꿀 수 있습니다.
 
 ```bash
 a2review repo add owner/repo \
