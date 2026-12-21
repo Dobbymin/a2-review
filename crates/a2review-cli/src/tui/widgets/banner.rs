@@ -1,4 +1,4 @@
-pub(super) const COMPACT: &str = "A2 REVIEW · TUI";
+pub(super) const TITLE: &str = "A2 REVIEW";
 pub(super) const WIDE: &str = concat!(
     "  █████╗ ██████╗     ██████╗ ███████╗██╗   ██╗██╗███████╗██╗    ██╗\n",
     " ██╔══██╗╚════██╗    ██╔══██╗██╔════╝██║   ██║██║██╔════╝██║    ██║\n",

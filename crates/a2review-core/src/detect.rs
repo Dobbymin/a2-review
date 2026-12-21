@@ -400,16 +400,43 @@ pub fn has_valid_cross_review_for_sha(comments: &[PrComment], head_sha: &str) ->
 }
 
 /// Accept exactly one complete JSON object, optionally in a sole JSON fence.
+/// Find the single JSON verdict object in a reviewer's reply.
+///
+/// CLIs often wrap the object in a sentence or a code fence. The object
+/// itself is still validated strictly by the caller; only the surrounding
+/// text is ignored. Two or more candidate objects are ambiguous and refused.
+fn extract_verdict_json(text: &str) -> Option<&str> {
+    // Every JSON object in the reply, fenced or not, is a candidate. Only one
+    // may carry a verdict: a reply that quotes another verdict (for example
+    // from the diff) next to its own is ambiguous and refused.
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(offset) = text[index..].find('{') {
+        let start = index + offset;
+        let mut values =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        match values.next() {
+            Some(Ok(value)) => {
+                let end = start + values.byte_offset();
+                if value.get("verdict").is_some() {
+                    found.push(&text[start..end]);
+                }
+                index = end;
+            }
+            _ => index = start + 1,
+        }
+    }
+    match found.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
 pub fn parse_review_verdict(raw: &str) -> Option<ReviewVerdict> {
     if raw.len() > 64 * 1024 {
         return None;
     }
-    let text = raw.trim();
-    let json = text
-        .strip_prefix("```json\n")
-        .or_else(|| text.strip_prefix("```json\r\n"))
-        .map(|inside| inside.strip_suffix("\n```"))
-        .unwrap_or(Some(text))?;
+    let json = extract_verdict_json(raw.trim())?;
     // Serde's struct visitor also accepts positional arrays. Reject those
     // in addition to unknown, duplicate, or missing fields.
     let shape: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -815,7 +842,40 @@ mod tests {
         assert!(
             parse_review_verdict(&format!("\x60\x60\x60json\r\n{valid}\r\n\x60\x60\x60")).is_some()
         );
-        assert!(parse_review_verdict(&format!("{valid}\nextra")).is_none());
+        // Reviewer CLIs often add a sentence around the object or use a
+        // plain fence; the object alone is still validated strictly.
+        assert!(parse_review_verdict(&format!("{valid}\nextra")).is_some());
+        assert!(parse_review_verdict(&format!("Here is my review:\n{valid}\nDone.")).is_some());
+        assert!(
+            parse_review_verdict(&format!(
+                "Review:\n\x60\x60\x60\n{valid}\n\x60\x60\x60\nThanks"
+            ))
+            .is_some()
+        );
+        // Two verdict objects are ambiguous, whatever surrounds them.
+        assert!(parse_review_verdict(&format!("{valid}\n{valid}")).is_none());
+        assert!(
+            parse_review_verdict(&format!(
+                "\x60\x60\x60json\n{valid}\n\x60\x60\x60\n\x60\x60\x60json\n{valid}\n\x60\x60\x60"
+            ))
+            .is_none()
+        );
+        assert!(parse_review_verdict("I could not review this { change }.").is_none());
+        // A bare verdict next to a fenced one (quoted from the diff) is refused.
+        let fail = r#"{"verdict":"CHANGES_REQUESTED","findings":[{"severity":"high","category":"regression","file_path":"src/lib.rs","line_range":{"start":1,"end":1},"evidence":"e","repro_scenario":"r","required_action":"a"}],"checked_risks":[]}"#;
+        assert!(
+            parse_review_verdict(&format!(
+                "{fail}\nThe diff says:\n\x60\x60\x60json\n{valid}\n\x60\x60\x60"
+            ))
+            .is_none()
+        );
+        // A fenced non-verdict object does not hide the real verdict.
+        assert!(
+            parse_review_verdict(&format!(
+                "package.json:\n\x60\x60\x60json\n{{\"name\":\"x\"}}\n\x60\x60\x60\n{valid}"
+            ))
+            .is_some()
+        );
         for invalid in [
             r#"Verdict: PASS"#,
             r#"["PASS",[],["ok"]]"#,

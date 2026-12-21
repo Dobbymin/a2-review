@@ -35,15 +35,21 @@ Running `a2review` in an interactive terminal launches the fullscreen dashboard:
 
 | Key / Input | Action |
 | --- | --- |
-| `1` / `2` / `3` | Switch panes: **1 Repos**, **2 Stream**, **3 Menu** |
+| `←` / `→` (or `Tab` / `Shift-Tab`, `1`–`4`) | Switch views: **Repos**, **Stream**, **Menu**, **Logs** |
+| `↑` / `↓` | Move the selection in **Repos** / **Menu**; scroll one line in **Stream** / **Logs** |
+| `PgUp` / `PgDn` | Move one page |
+| `Home` / `End` | Jump to the first / last item; in **Stream**, `End` follows new lines again |
 | `Enter` / `Space` | Toggle the selected repository in **Repos**; run the selected action in **Menu** |
-| `j` / `k` or Arrow keys | Move / scroll |
-| `Ctrl-d` / `Ctrl-u` | Scroll 12 lines down / up |
-| `g` / `G` | Jump to top / bottom |
+| `Esc` / `s` | Stop the running foreground stream |
+| `e` / `r` | In **Logs**: switch between errors only and all events / reload |
+| `?` | Show all keys (any key closes it) |
 | `m` | Release mouse capture for terminal text selection |
-| `Esc` / `s` | Stop active foreground stream |
 | `q` | Quit and restore terminal |
 
+`j` / `k`, `g` / `G` and `Ctrl-d` / `Ctrl-u` still work as aliases.
+
+- The layout follows the terminal size, also while resizing. From 80 columns the list and the stream sit side by side; below that only the focused view is shown. Long stream and log lines wrap instead of being cut. The large banner appears only in tall windows (32 rows or more).
+- The two lines under the banner are the view switcher and a short status: GitHub account, daemon on/off, last poll time and open PR count.
 - Switching tabs does not stop an active stream (keeps the latest 1,000 lines in memory).
 - Use `a2review --plain` for the line-oriented menu (also used automatically for redirected streams, CI, and `TERM=dumb`).
 - `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.

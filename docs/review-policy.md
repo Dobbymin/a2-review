@@ -29,6 +29,8 @@ Only `diff-whitespace` ships as a deterministic check. General test, lint or sch
 
 - The default `diff-only` mode obtains the PR diff via `gh` without checking out PR files. Large diffs may be truncated to `max_diff_chars`; a pass is not coverage of unseen lines. Fork reviews are off unless explicitly enabled.
 - Live review sends PR content to the configured adapter, which may send it to its provider. Both context modes start the reviewer in an empty directory and remove `GH_TOKEN` and `GITHUB_TOKEN` from its environment. **Neither mode is an OS sandbox**; other credentials and files may still be accessible to that process. Use trusted adapters/accounts with only the permissions they need.
+- Built-in adapters receive the prompt on standard input, so large diffs do not hit the OS argument limit. `claude` runs in print mode with no tools (`--tools ""`) and no MCP servers. `codex exec` runs read-only with `--skip-git-repo-check`, because the empty review directory is not a git repository, and its final answer is read from `--output-last-message`.
+- A reply may wrap the single JSON verdict in a sentence or a code fence; the object itself is still validated strictly, and a reply with two verdict objects is rejected.
 - The review is a comment, not a required GitHub status check. Enforce authorship and merge requirements in repository policy. A normal diff-only `verify` checks receipt headers, family rules and the current head, not who wrote the comment. See the verification exceptions and blocker handling below.
 
 ## PR Author Model Tagging

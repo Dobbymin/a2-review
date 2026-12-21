@@ -97,14 +97,79 @@ fn classify_failure_code(
     }
 }
 
+/// A fixed, non-sensitive explanation for common reviewer CLI failures.
+/// Only the label leaves this function, never the raw process output.
+fn failure_hint(stderr_and_stdout: &str) -> Option<(&'static str, &'static str)> {
+    let low = stderr_and_stdout.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    if has(&["skip-git-repo-check", "not inside a trusted directory"]) {
+        Some((
+            "not_git_repo",
+            "the CLI refused to run outside a git repository",
+        ))
+    } else if has(&[
+        "unknown option",
+        "unexpected argument",
+        "unrecognized option",
+        "unknown argument",
+    ]) {
+        Some((
+            "unsupported_cli_option",
+            "the installed CLI does not accept an option A2Review passes; update the CLI",
+        ))
+    } else if low.lines().any(|line| {
+        line.contains("model")
+            && [
+                "not found",
+                "not supported",
+                "does not exist",
+                "invalid model",
+                "unknown model",
+                "not available",
+            ]
+            .iter()
+            .any(|w| line.contains(w))
+    }) {
+        Some((
+            "model_unavailable",
+            "the configured model is not available to this CLI account; change `model` in config.toml",
+        ))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct AdapterCommand {
+    bin: String,
+    args: Vec<String>,
+    /// Send the prompt on stdin instead of argv. Large diffs would otherwise
+    /// hit the OS argument size limit before the reviewer even starts.
+    prompt_on_stdin: bool,
+    /// The CLI writes its final answer to `result_file`; stdout is progress.
+    reads_result_file: bool,
+}
+
+impl AdapterCommand {
+    fn argv(bin: String, args: Vec<String>) -> Self {
+        Self {
+            bin,
+            args,
+            prompt_on_stdin: false,
+            reads_result_file: false,
+        }
+    }
+}
+
 fn build_adapter_command(
     profile: &ReviewerProfile,
     prompt: &str,
     prompt_file_path: &Path,
+    result_file_path: &Path,
     work_dir: &Path,
-) -> std::result::Result<(String, Vec<String>), String> {
+) -> std::result::Result<AdapterCommand, String> {
     match profile.adapter {
-        AdapterKind::Agy => Ok((
+        AdapterKind::Agy => Ok(AdapterCommand::argv(
             profile.bin.clone().unwrap_or_else(|| "agy".into()),
             vec![
                 "--sandbox".into(),
@@ -120,7 +185,7 @@ fn build_adapter_command(
                 format!("--print={prompt}"),
             ],
         )),
-        AdapterKind::Gemini => Ok((
+        AdapterKind::Gemini => Ok(AdapterCommand::argv(
             profile.bin.clone().unwrap_or_else(|| "gemini".into()),
             vec![
                 "-m".into(),
@@ -131,28 +196,45 @@ fn build_adapter_command(
                 prompt.to_string(),
             ],
         )),
-        AdapterKind::Claude => Ok((
-            profile.bin.clone().unwrap_or_else(|| "claude".into()),
-            vec![
+        // No tools at all: the reviewer only reads the prompt and answers.
+        // Plan mode is not used because it steers the model toward writing a
+        // plan instead of returning the requested JSON in print mode.
+        AdapterKind::Claude => Ok(AdapterCommand {
+            bin: profile.bin.clone().unwrap_or_else(|| "claude".into()),
+            args: vec![
                 "-p".into(),
-                prompt.to_string(),
                 "--model".into(),
                 profile.model.clone(),
-                "--permission-mode".into(),
-                "plan".into(),
+                "--tools".into(),
+                String::new(),
+                "--strict-mcp-config".into(),
+                "--disable-slash-commands".into(),
+                "--output-format".into(),
+                "text".into(),
             ],
-        )),
-        AdapterKind::Codex => Ok((
-            profile.bin.clone().unwrap_or_else(|| "codex".into()),
-            vec![
+            prompt_on_stdin: true,
+            reads_result_file: false,
+        }),
+        // The reviewer runs in an empty temporary directory, which is not a git
+        // repository; without --skip-git-repo-check `codex exec` refuses to run.
+        AdapterKind::Codex => Ok(AdapterCommand {
+            bin: profile.bin.clone().unwrap_or_else(|| "codex".into()),
+            args: vec![
                 "exec".into(),
                 "--model".into(),
                 profile.model.clone(),
                 "--sandbox".into(),
                 "read-only".into(),
-                prompt.to_string(),
+                "--skip-git-repo-check".into(),
+                "--color".into(),
+                "never".into(),
+                "--output-last-message".into(),
+                result_file_path.display().to_string(),
+                "-".into(),
             ],
-        )),
+            prompt_on_stdin: true,
+            reads_result_file: true,
+        }),
         AdapterKind::Custom => {
             let Some(b) = profile.bin.clone() else {
                 return Err("custom adapter requires `bin` in config.toml".into());
@@ -174,7 +256,7 @@ fn build_adapter_command(
                     )
                 })
                 .collect();
-            Ok((b, resolved))
+            Ok(AdapterCommand::argv(b, resolved))
         }
     }
 }
@@ -214,7 +296,19 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
         }
     };
 
-    let (bin, args) = match build_adapter_command(profile, prompt, prompt_file.path(), work_dir) {
+    // The final answer file lives outside the reviewer's working directory.
+    let result_file = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(e) => return failed(&format!("failed to prepare result file: {e}")),
+    };
+
+    let command = match build_adapter_command(
+        profile,
+        prompt,
+        prompt_file.path(),
+        result_file.path(),
+        work_dir,
+    ) {
         Ok(cmd) => cmd,
         Err(err) => {
             return AdapterOutput {
@@ -226,18 +320,37 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
             };
         }
     };
+    let stdin = if command.prompt_on_stdin {
+        match std::fs::File::open(prompt_file.path()) {
+            Ok(file) => Stdio::from(file),
+            Err(e) => return failed(&format!("failed to open prompt file: {e}")),
+        }
+    } else {
+        Stdio::null()
+    };
 
     // Strip GitHub write tokens from reviewer subprocess environment
-    let mut cmd = Command::new(&bin);
-    cmd.args(&args)
+    let mut cmd = Command::new(&command.bin);
+    cmd.args(&command.args)
         .current_dir(work_dir)
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (status, stdout, stderr) = match capture(cmd, Duration::from_secs(profile.timeout_secs)) {
+    // Progress output is only kept for failure classification, so a chatty
+    // CLI must not fail the review by printing too much of it.
+    let stdout_overflow = if command.reads_result_file {
+        Overflow::KeepTail
+    } else {
+        Overflow::Fail
+    };
+    let (status, stdout, stderr) = match capture_with(
+        cmd,
+        Duration::from_secs(profile.timeout_secs),
+        stdout_overflow,
+    ) {
         Ok(output) => output,
         Err(reason) => return failed(reason),
     };
@@ -250,15 +363,42 @@ pub fn run_reviewer(profile: &ReviewerProfile, prompt: &str, work_dir: &Path) ->
         );
         let status_kind = classify_failure(&diagnostic);
         let code = classify_failure_code(status_kind, status);
+        let hint = failure_hint(&String::from_utf8_lossy(&stderr));
+        let (error, diagnostic) = match hint {
+            Some((label, explanation)) => (
+                format!("Reviewer exited with {status} ({status_kind:?}): {explanation}"),
+                format!("category={code}; exit={status}; hint={label}"),
+            ),
+            None => (
+                format!("Reviewer exited with {status} ({status_kind:?})"),
+                format!("category={code}; exit={status}"),
+            ),
+        };
         return AdapterOutput {
             ok: false,
             status: status_kind,
             text: String::new(),
-            error: format!("Reviewer exited with {status} ({status_kind:?})"),
-            diagnostic: Some(format!("category={code}; exit={status}")),
+            error,
+            diagnostic: Some(diagnostic),
         };
     }
 
+    let stdout = if command.reads_result_file {
+        // Never fall back to progress output: it can echo the prompt.
+        use std::io::Read;
+        let mut answer = Vec::new();
+        match std::fs::File::open(result_file.path())
+            .and_then(|f| f.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut answer))
+        {
+            Ok(_) if answer.len() > OUTPUT_LIMIT => {
+                return failed("Reviewer exceeded the output limit");
+            }
+            Ok(_) => answer,
+            Err(_) => return failed("Reviewer wrote no final message"),
+        }
+    } else {
+        stdout
+    };
     let Ok(stdout) = String::from_utf8(stdout) else {
         return failed("Reviewer output is not UTF-8");
     };
@@ -287,6 +427,17 @@ fn failed(reason: &str) -> AdapterOutput {
 
 type Captured = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
 
+const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// What to do when a captured stream grows past `OUTPUT_LIMIT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overflow {
+    /// The stream carries the answer: refuse an oversized one.
+    Fail,
+    /// The stream is progress or diagnostics: keep only its latest part.
+    KeepTail,
+}
+
 pub(crate) fn run_bounded(
     command: Command,
     timeout: Duration,
@@ -294,19 +445,25 @@ pub(crate) fn run_bounded(
     capture(command, timeout)
 }
 
+fn capture(command: Command, timeout: Duration) -> Result<Captured, &'static str> {
+    capture_with(command, timeout, Overflow::Fail)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn capture(_: Command, _: Duration) -> Result<Captured, &'static str> {
+fn capture_with(_: Command, _: Duration, _: Overflow) -> Result<Captured, &'static str> {
     Err("Reviewer process capture requires macOS or Linux; no reviewer launched")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn capture(mut command: Command, timeout: Duration) -> Result<Captured, &'static str> {
+fn capture_with(
+    mut command: Command,
+    timeout: Duration,
+    stdout_overflow: Overflow,
+) -> Result<Captured, &'static str> {
     use std::io::{self, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::time::Instant;
-
-    const OUTPUT_LIMIT: usize = 64 * 1024;
 
     fn nonblocking(fd: i32) -> Result<(), &'static str> {
         // SAFETY: fd is a live pipe owned by the parent.
@@ -317,7 +474,11 @@ fn capture(mut command: Command, timeout: Duration) -> Result<Captured, &'static
         Ok(())
     }
 
-    fn drain(pipe: &mut Option<impl Read>, captured: &mut Vec<u8>) -> Result<bool, &'static str> {
+    fn drain(
+        pipe: &mut Option<impl Read>,
+        captured: &mut Vec<u8>,
+        overflow: Overflow,
+    ) -> Result<bool, &'static str> {
         let Some(reader) = pipe else { return Ok(false) };
         let mut chunk = [0_u8; 8192];
         match reader.read(&mut chunk) {
@@ -326,10 +487,16 @@ fn capture(mut command: Command, timeout: Duration) -> Result<Captured, &'static
                 Ok(true)
             }
             Ok(n) => {
-                if captured.len() + n > OUTPUT_LIMIT {
-                    return Err("Reviewer exceeded the output limit");
-                }
                 captured.extend_from_slice(&chunk[..n]);
+                if captured.len() > OUTPUT_LIMIT {
+                    match overflow {
+                        Overflow::Fail => return Err("Reviewer exceeded the output limit"),
+                        Overflow::KeepTail => {
+                            let excess = captured.len() - OUTPUT_LIMIT;
+                            captured.drain(..excess);
+                        }
+                    }
+                }
                 Ok(true)
             }
             Err(e)
@@ -370,8 +537,8 @@ fn capture(mut command: Command, timeout: Duration) -> Result<Captured, &'static
             if started.elapsed() >= timeout {
                 return Err("Reviewer timed out");
             }
-            let out_progress = drain(&mut stdout_pipe, &mut stdout)?;
-            let err_progress = drain(&mut stderr_pipe, &mut stderr)?;
+            let out_progress = drain(&mut stdout_pipe, &mut stdout, stdout_overflow)?;
+            let err_progress = drain(&mut stderr_pipe, &mut stderr, Overflow::KeepTail)?;
             if stdout_pipe.is_none() && stderr_pipe.is_none() {
                 // Observe exit without reaping, so the PID/group cannot be reused
                 // before terminating any processes still in the reviewer's group.
@@ -578,10 +745,11 @@ printf '%70000s' ' '"#,
             timeout_secs: 120,
             enabled: true,
         };
-        let (bin, args) = build_adapter_command(
+        let AdapterCommand { bin, args, .. } = build_adapter_command(
             &profile,
             "Review this PR",
             Path::new("/tmp/p"),
+            Path::new("/tmp/r"),
             Path::new("/tmp/w"),
         )
         .unwrap();
@@ -619,6 +787,175 @@ printf '%70000s' ' '"#,
         assert!(!diag.contains("SYNTHETIC_PRIVATE_CODE_MARKER_98765"));
         assert!(!diag.contains("CUSTOM_CRED_TOKEN_ABC"));
         assert!(diag.contains("category=cli_usage_error"));
+    }
+
+    fn profile(adapter: AdapterKind, bin: Option<String>) -> ReviewerProfile {
+        ReviewerProfile {
+            id: "reviewer".into(),
+            adapter,
+            family: crate::model::ModelFamily::Gpt,
+            model: "test-model".into(),
+            bin,
+            args_template: vec![],
+            timeout_secs: 10,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn codex_runs_outside_git_and_takes_prompt_on_stdin() {
+        let cmd = build_adapter_command(
+            &profile(AdapterKind::Codex, None),
+            "Review this PR",
+            Path::new("/tmp/p"),
+            Path::new("/tmp/answer.txt"),
+            Path::new("/tmp/w"),
+        )
+        .unwrap();
+        assert_eq!(cmd.bin, "codex");
+        assert_eq!(cmd.args[0], "exec");
+        assert!(cmd.args.contains(&"--skip-git-repo-check".to_string()));
+        let out = cmd
+            .args
+            .iter()
+            .position(|a| a == "--output-last-message")
+            .unwrap();
+        assert_eq!(cmd.args[out + 1], "/tmp/answer.txt");
+        assert_eq!(cmd.args.last().unwrap(), "-");
+        assert!(cmd.prompt_on_stdin && cmd.reads_result_file);
+        assert!(!cmd.args.iter().any(|a| a.contains("Review this PR")));
+    }
+
+    #[test]
+    fn claude_has_no_tools_and_takes_prompt_on_stdin() {
+        let cmd = build_adapter_command(
+            &profile(AdapterKind::Claude, None),
+            "Review this PR",
+            Path::new("/tmp/p"),
+            Path::new("/tmp/r"),
+            Path::new("/tmp/w"),
+        )
+        .unwrap();
+        assert_eq!(cmd.bin, "claude");
+        assert_eq!(cmd.args[0], "-p");
+        let tools = cmd.args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(cmd.args[tools + 1], "");
+        assert!(
+            !cmd.args
+                .iter()
+                .any(|a| a == "--permission-mode" || a == "plan")
+        );
+        assert!(cmd.prompt_on_stdin && !cmd.reads_result_file);
+        assert!(!cmd.args.iter().any(|a| a.contains("Review this PR")));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(name);
+        fs::write(&bin, body).unwrap();
+        let mut perms = fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin, perms).unwrap();
+        bin.display().to_string()
+    }
+
+    /// A fake `codex` that behaves like the real CLI: it refuses to run
+    /// outside a git repository unless told otherwise, floods progress
+    /// output, and writes the final answer to --output-last-message.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn codex_review_succeeds_with_large_prompt_and_noisy_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(
+            dir.path(),
+            "codex",
+            r#"#!/bin/sh
+skip=no; out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-git-repo-check) skip=yes ;;
+    --output-last-message) shift; out="$1" ;;
+  esac
+  shift
+done
+if [ "$skip" != yes ]; then
+  echo "Not inside a trusted directory and --skip-git-repo-check was not specified." >&2
+  exit 1
+fi
+bytes=$(wc -c | tr -d " ")
+printf '%90000s' ' ' >&2
+printf '%90000s' ' '
+printf '{"verdict":"PASS","findings":[],"checked_risks":["prompt bytes %s"]}' "$bytes" > "$out"
+"#,
+        );
+        let work = tempfile::tempdir().unwrap();
+        // Larger than Linux's 128 KiB single-argument limit.
+        let prompt = "가".repeat(100_000);
+        let out = run_reviewer(
+            &profile(AdapterKind::Codex, Some(bin)),
+            &prompt,
+            work.path(),
+        );
+        assert!(out.ok, "{} {:?}", out.error, out.diagnostic);
+        let verdict = crate::detect::parse_review_verdict(&out.text).unwrap();
+        assert_eq!(
+            verdict.checked_risks,
+            vec![format!("prompt bytes {}", prompt.len())]
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn codex_without_final_message_does_not_use_progress_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let verdict = r#"{"verdict":"PASS","findings":[],"checked_risks":["echoed"]}"#;
+        let bin = script(
+            dir.path(),
+            "codex",
+            &format!("#!/bin/sh\nprintf '%s' '{verdict}'\nexit 0\n"),
+        );
+        let out = run_reviewer(&profile(AdapterKind::Codex, Some(bin)), "x", dir.path());
+        assert!(!out.ok);
+        assert!(
+            out.error.contains("Reviewer returned empty output"),
+            "{}",
+            out.error
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn failure_hint_names_the_cause_without_raw_output() {
+        let dir = tempfile::tempdir().unwrap();
+        for (body, label) in [
+            (
+                "echo 'SECRET_MARKER: --skip-git-repo-check was not specified' >&2; exit 1",
+                "not_git_repo",
+            ),
+            (
+                "echo 'SECRET_MARKER: The model test-model does not exist' >&2; exit 1",
+                "model_unavailable",
+            ),
+            (
+                "echo 'SECRET_MARKER: error: unknown option --tools' >&2; exit 1",
+                "unsupported_cli_option",
+            ),
+            (
+                "echo 'model: test-model'; echo 'SECRET_MARKER: sh: rg: not found' >&2; exit 1",
+                "",
+            ),
+        ] {
+            let bin = script(dir.path(), "cli", &format!("#!/bin/sh\n{body}\n"));
+            let out = run_reviewer(&profile(AdapterKind::Codex, Some(bin)), "x", dir.path());
+            let diag = out.diagnostic.unwrap();
+            if label.is_empty() {
+                assert!(!diag.contains("hint="), "{diag}");
+            } else {
+                assert!(diag.ends_with(&format!("hint={label}")), "{diag}");
+            }
+            assert!(!diag.contains("SECRET_MARKER") && !out.error.contains("SECRET_MARKER"));
+        }
     }
 
     #[test]

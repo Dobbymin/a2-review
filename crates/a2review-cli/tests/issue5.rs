@@ -471,7 +471,14 @@ fn update_during_pending_watch_reopens_tui_before_starting_watch() {
     terminal.send(b"3\r");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !f.temp.join("probe-is-held").exists() {
-        assert!(Instant::now() < deadline, "watch probe did not start");
+        // Keep reading like a real terminal: a full PTY buffer would block
+        // the dashboard's next draw and with it the key that starts the probe.
+        terminal.drain();
+        assert!(
+            Instant::now() < deadline,
+            "watch probe did not start:\n{}",
+            String::from_utf8_lossy(&terminal.buffer)
+        );
         thread::sleep(Duration::from_millis(10));
     }
     fs::rename(replacement, binary).unwrap();
@@ -511,7 +518,8 @@ fn dashboard_draws_both_banners_and_restores_terminal_on_quit() {
     fs::write(state_dir.join("state.json"), history.to_string()).unwrap();
     let mut cmd = f.command();
     cmd.env("NO_COLOR", "1");
-    let mut terminal = Terminal::start(cmd, 76, 26);
+    // Tall enough for the large banner, wide enough for both panes.
+    let mut terminal = Terminal::start(cmd, 100, 32);
     terminal.wait_for("\x1b[?1049h");
     terminal.wait_for("█████╗");
     terminal.wait_for("┌Review");
@@ -536,6 +544,7 @@ fn dashboard_draws_both_banners_and_restores_terminal_on_quit() {
         },
         0
     );
+    // Below the banner height the title moves into the view line.
     terminal.wait_for("REVIEW");
     terminal.send(b"q");
     assert!(terminal.wait_exit().success());
@@ -641,8 +650,9 @@ fn repo_toggle_and_manage_suspend_and_resume() {
         thread::sleep(Duration::from_millis(10));
     }
 
-    // SGR left click on the Menu tab, then Vim navigation to item six.
-    terminal.send(b"\x1b[<0;25;10Mjjjjj\r");
+    // SGR left click on the Menu tab (first line, after " A2 REVIEW │ 1 Repos
+    // 2 Stream "), then arrow keys down to item six.
+    terminal.send(b"\x1b[<0;36;1M\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
     terminal.wait_for("\x1b[?1049l");
     terminal.wait_for("Manage connected repositories");
     terminal.send(b"\x1b");

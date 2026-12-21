@@ -201,7 +201,7 @@ impl Dashboard<'_> {
         };
         if let Some(hb) = read_heartbeat(&cfg.state_dir) {
             let ts = hb.updated_at.with_timezone(&Local).format("%H:%M");
-            self.state.heartbeat = format!("확인 {ts} · PR {} · {}", hb.open_prs, hb.status);
+            self.state.heartbeat = format!("마지막 점검 {ts} · 열린 PR {}", hb.open_prs);
         }
         if let Ok(entries) = read_events(
             &cfg.state_dir,
@@ -394,7 +394,7 @@ impl Dashboard<'_> {
                 .as_ref()
                 .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
         {
-            return Err("실행 중입니다. 다른 작업을 시작하려면 Esc/s로 먼저 중단하세요.".into());
+            return Err("실행 중입니다. 다른 작업을 시작하려면 Esc로 먼저 중단하세요.".into());
         }
         // Explicit actions supersede the read-only background summary.
         self.pending = None;
