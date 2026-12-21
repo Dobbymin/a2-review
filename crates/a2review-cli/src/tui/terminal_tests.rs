@@ -57,7 +57,7 @@ fn panic_restores_terminal_without_screen_drop() {
                 &mut s,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut window
+                &raw mut window
             ),
             0
         );
