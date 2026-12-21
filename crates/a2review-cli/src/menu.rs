@@ -172,6 +172,7 @@ pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
         println!("  5) Daemon Stop        백그라운드 데몬 중지·해제");
         println!("  6) 저장소 관리");
         println!("  7) GitHub 인증");
+        println!("  8) 업데이트 (Update)");
         println!("  q) 종료");
         let Some(choice) = prompt("선택: ")? else {
             break;
@@ -205,6 +206,13 @@ pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
                     offer_picker = true;
                 }
             }),
+            "8" => {
+                let binary = crate::update_runtime::RunningBinary::capture();
+                match crate::update_runtime::run_update(path) {
+                    Ok(()) if binary.replaced() => return binary.relaunch(None),
+                    result => result,
+                }
+            }
             _ => Err(format!("알 수 없는 선택: {choice}")),
         };
         report(result);

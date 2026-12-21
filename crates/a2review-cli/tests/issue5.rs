@@ -581,6 +581,50 @@ fn plain_ci_and_json_keep_non_dashboard_output() {
 }
 
 #[test]
+fn dashboard_update_is_visible_and_runs_without_stopping_watch() {
+    let f = Fixture::new();
+    f.menu_config();
+    let binary = f.temp.join("bin/a2review");
+    fs::copy(env!("CARGO_BIN_EXE_a2review"), &binary).unwrap();
+    let mut command = f.command_at(&binary);
+    command.arg("--config").arg(f.config());
+    let mut terminal = Terminal::start(command, 120, 30);
+    terminal.wait_for("┌Review");
+    terminal.send(b"3\r");
+    terminal.wait_for("watchstarted");
+    terminal.send(b"3");
+    terminal.wait_for("(Update)");
+
+    // The update runner reads this invalid config before accessing releases.
+    // The request exercises the real command with no network or installation.
+    fs::write(f.config(), "[invalid\n").unwrap();
+    terminal.send(b"jjjjjjj\r");
+    terminal.wait_for("parse");
+    terminal.wait_for("실패:");
+    fs::write(f.config(), "[[repos]]\nrepo = \"fixture-user/menu\"\n").unwrap();
+    terminal.send(b"s");
+    terminal.wait_for("중단했습니다.");
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
+}
+
+#[test]
+fn plain_update_is_visible_and_uses_the_update_runner() {
+    let f = Fixture::new();
+    f.menu_config();
+    let mut command = f.command();
+    command.arg("--plain");
+    let mut terminal = Terminal::start(command, 100, 30);
+    terminal.wait_for("8) 업데이트 (Update)");
+    terminal.wait_for("선택: ");
+    fs::write(f.config(), "[invalid\n").unwrap();
+    terminal.send(b"8\n");
+    terminal.wait_for("failed to parse");
+    // An invalid config also prevents the following menu refresh.
+    assert!(!terminal.wait_exit().success());
+}
+
+#[test]
 fn repo_toggle_and_manage_suspend_and_resume() {
     let f = Fixture::new();
     f.menu_config();

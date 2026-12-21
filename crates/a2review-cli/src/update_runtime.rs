@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions, TryLockError},
-    io,
+    io::{self, Write},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         process::CommandExt,
@@ -16,6 +16,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) const REJECTED_UPDATE_PREFIX: &str = "A2REVIEW_REJECTED_UPDATE=";
 
 pub(crate) struct RunningBinary {
     #[cfg(unix)]
@@ -47,11 +49,23 @@ impl RunningBinary {
     }
 
     pub(crate) fn replaced(&self) -> bool {
+        self.current_replacement().is_some()
+    }
+
+    fn current_replacement(&self) -> Option<(u64, u64)> {
         #[cfg(unix)]
-        if let Some((path, original)) = &self.installed {
-            return installed_identity(path).is_ok_and(|current| current != *original);
+        if let Some((path, original)) = &self.installed
+            && let Ok(current) = installed_identity(path)
+            && current != *original
+        {
+            return Some(current);
         }
-        false
+        None
+    }
+
+    pub(crate) fn replacement_generation(&self) -> Option<String> {
+        self.current_replacement()
+            .map(|(device, inode)| format!("{device}:{inode}"))
     }
 
     pub(crate) fn ready_replacement(&self) -> bool {
@@ -215,8 +229,20 @@ pub(crate) fn probe(config: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn check_start(binary: &Path, config: &Path) -> Result<(), String> {
-    let mut child = Command::new(binary)
+fn check_start(binary: &Path, config: &Path, previous_mask: libc::sigset_t) -> Result<(), String> {
+    check_start_with_timeout(binary, config, previous_mask, Duration::from_secs(5))
+}
+
+#[cfg(unix)]
+fn check_start_with_timeout(
+    binary: &Path,
+    config: &Path,
+    previous_mask: libc::sigset_t,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut command = Command::new(binary);
+    crate::update::restore_probe_signal_mask(&mut command, previous_mask);
+    let mut child = command
         .arg("--config")
         .arg(config)
         .arg("update-probe")
@@ -225,7 +251,7 @@ fn check_start(binary: &Path, config: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
@@ -236,6 +262,7 @@ fn check_start(binary: &Path, config: &Path) -> Result<(), String> {
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             other => {
+                // SIGKILL cannot be masked by this child or its launcher.
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(match other {
@@ -248,47 +275,124 @@ fn check_start(binary: &Path, config: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+struct FinishInstall(libc::sigset_t);
+
+#[cfg(unix)]
+impl FinishInstall {
+    fn defer_shutdown() -> io::Result<Self> {
+        // SAFETY: pthread_sigmask receives initialized signal sets on the
+        // calling thread. Other process-group members keep their own masks.
+        unsafe {
+            let mut blocked = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut blocked);
+            for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+                libc::sigaddset(&mut blocked, signal);
+            }
+            let result = libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut old);
+            if result == 0 {
+                Ok(Self(old))
+            } else {
+                Err(io::Error::from_raw_os_error(result))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FinishInstall {
+    fn drop(&mut self) {
+        // SAFETY: this restores the same thread's prior mask.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(unix)]
+fn update_message(mut output: impl Write, message: std::fmt::Arguments<'_>) {
+    // The TUI may have closed its capture after a terminal hangup. Status
+    // output must never interrupt installation or turn success into failure.
+    let _ = writeln!(output, "{message}");
+}
+
+#[cfg(unix)]
 pub(crate) fn run_update(config: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| e.to_string())?;
     let cfg = a2review_core::config::Config::load_optional(config).map_err(|e| e.to_string())?;
-    let Some(mut next) = crate::update::prepare_update(&exe, env!("CARGO_PKG_VERSION"))
+    let Some(next) = crate::update::prepare_update(&exe, env!("CARGO_PKG_VERSION"))
         .map_err(|e| e.to_string())?
     else {
-        println!(
-            "A2Review {} is already up to date.",
-            env!("CARGO_PKG_VERSION")
+        update_message(
+            io::stdout().lock(),
+            format_args!(
+                "A2Review {} is already up to date.",
+                env!("CARGO_PKG_VERSION")
+            ),
         );
         return Ok(());
     };
-    eprintln!(
-        "Verified A2Review {}. Waiting for active reviews to finish.",
-        next.version()
+    update_message(
+        io::stderr().lock(),
+        format_args!(
+            "Verified A2Review {}. Waiting for active reviews to finish.",
+            next.version()
+        ),
     );
-    let _guard = wait_for_reviews(
+    let guard = wait_for_reviews(
         next.target(),
         cfg.as_ref().map(|cfg| cfg.state_dir.as_path()),
         Instant::now() + Duration::from_secs(30),
     )?;
+    // The updater owns the transaction on this thread. Do not deliver a
+    // terminal signal until the binary and lock cleanup have both completed.
+    // The plain menu's Ctrl+C helper increments a counter, not a termination
+    // flag; HUP and TERM are blocked in that helper from thread creation.
+    let installing = FinishInstall::defer_shutdown().map_err(|e| e.to_string())?;
+    let result = install_prepared(next, &exe, config, installing.0);
+    drop(guard);
+    drop(installing);
+    result
+}
+
+#[cfg(unix)]
+fn install_prepared(
+    mut next: crate::update::PreparedUpdate,
+    exe: &Path,
+    config: &Path,
+    previous_mask: libc::sigset_t,
+) -> Result<(), String> {
     next.activate().map_err(|e| e.to_string())?;
     let version = next.version().to_owned();
     // Check the installed path, not only the staged file. It has already been
     // verified and run successfully in the private staging directory.
-    let check = crate::update::verify_installed(&exe, &version)
+    let check = crate::update::verify_installed(exe, &version, previous_mask)
         .map_err(|e| e.to_string())
-        .and_then(|()| check_start(&exe, config));
+        .and_then(|()| check_start(exe, config, previous_mask));
     if let Err(error) = check {
-        next.rollback().map_err(|rollback| {
-            format!("Could not start A2Review {version}: {error}; rollback failed: {rollback}")
-        })?;
+        if let Err(rollback) = next.rollback() {
+            if std::env::var_os("A2REVIEW_TUI_UPDATE").is_some()
+                && let Some(rejected) = next.activated_generation()
+            {
+                update_message(
+                    io::stderr().lock(),
+                    format_args!("{REJECTED_UPDATE_PREFIX}{rejected}"),
+                );
+            }
+            return Err(format!(
+                "Could not start A2Review {version}: {error}; rollback failed: {rollback}"
+            ));
+        }
         return Err(format!(
             "Could not start A2Review {version}: {error}. Restored the previous version."
         ));
     }
     next.finish().map_err(|e| e.to_string())?;
-    println!(
-        "Updated A2Review to {version}. Active watch sessions reload at a safe boundary; scheduled daemon runs use the new binary."
+    update_message(
+        io::stdout().lock(),
+        format_args!(
+            "Updated A2Review to {version}. Active watch sessions reload at a safe boundary; scheduled daemon runs use the new binary."
+        ),
     );
     Ok(())
 }
@@ -303,6 +407,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_defers_shutdown_and_restores_the_thread_mask() {
+        fn signals() -> [bool; 3] {
+            // SAFETY: a null new mask reads into initialized old mask storage.
+            unsafe {
+                let mut mask = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
+                    0
+                );
+                [libc::SIGHUP, libc::SIGTERM, libc::SIGINT]
+                    .map(|signal| libc::sigismember(&mask, signal) == 1)
+            }
+        }
+        let before = signals();
+        let installing = FinishInstall::defer_shutdown().unwrap();
+        assert_eq!(signals(), [true; 3]);
+        drop(installing);
+        assert_eq!(signals(), before);
+    }
+
+    #[test]
+    fn closed_output_pipes_do_not_interrupt_update_messages() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(
+            writer.write_all(b"test").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        update_message(&mut writer, format_args!("Waiting for active reviews"));
+        update_message(&mut writer, format_args!("Updated A2Review"));
+    }
+
+    #[test]
+    fn probe_resumes_the_original_mask_and_timeout_still_kills() {
+        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+
+        let installing = FinishInstall::defer_shutdown().unwrap();
+        // SAFETY: initialize a valid, explicitly unblocked signal set for
+        // the subprocess fixture, independent of the test runner's mask.
+        let unblocked = unsafe {
+            let mut mask = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            mask
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "kill -TERM $$; exit 42"]);
+        crate::update::restore_probe_signal_mask(&mut command, unblocked);
+        assert_eq!(command.status().unwrap().signal(), Some(libc::SIGTERM));
+
+        let fixture = tempfile::tempdir().unwrap();
+        let script = fixture.path().join("probe");
+        fs::write(&script, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let start = Instant::now();
+        let timeout = check_start_with_timeout(
+            &script,
+            fixture.path(),
+            installing.0,
+            Duration::from_millis(50),
+        );
+        assert!(timeout.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
     fn replaced_binary_cannot_start_a_review() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a2review");
@@ -310,17 +479,35 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         fs::write(&replacement, b"new").unwrap();
         let original = installed_identity(&path).unwrap();
+        let backup = dir.path().join("previous");
+        fs::hard_link(&path, &backup).unwrap();
         let running = RunningBinary {
             installed: Some((path.clone(), original)),
         };
         assert!(running.admit_review().unwrap().is_some());
-        fs::rename(replacement, path).unwrap();
+        fs::rename(replacement, &path).unwrap();
         let updating = review_lock(&running.installed.as_ref().unwrap().0).unwrap();
         updating.try_lock().unwrap();
         assert!(!running.ready_replacement());
         drop(updating);
         assert!(running.ready_replacement());
         assert!(running.admit_review().unwrap().is_none());
+
+        // Restore the exact old inode, as PreparedUpdate::rollback does.
+        let failed = running.replacement_generation().unwrap();
+        fs::hard_link(&path, dir.path().join("rejected")).unwrap();
+        fs::rename(backup, &path).unwrap();
+        assert!(running.replacement_generation().is_none());
+        assert!(running.admit_review().unwrap().is_some());
+        fs::write(&path, b"old").unwrap();
+        let verified = dir.path().join("external-verified");
+        fs::write(&verified, b"external newer release").unwrap();
+        fs::rename(verified, &path).unwrap();
+        assert_ne!(
+            running.replacement_generation().as_deref(),
+            Some(failed.as_str())
+        );
+        assert!(running.ready_replacement());
     }
 
     #[test]

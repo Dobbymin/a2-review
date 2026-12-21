@@ -5,7 +5,8 @@ use crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-pub(super) const MENU: [&str; 7] = [
+pub(super) const MENU_UPDATE: usize = 7;
+pub(super) const MENU: [&str; 8] = [
     "Foreground Watch",
     "Background Daemon",
     "One-shot Review",
@@ -13,6 +14,7 @@ pub(super) const MENU: [&str; 7] = [
     "Daemon Stop",
     "저장소 관리",
     "GitHub 인증",
+    "업데이트 (Update)",
 ];
 const MAX_LINES: usize = 1000;
 const MAX_CHARS: usize = 4096;

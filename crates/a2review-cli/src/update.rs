@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -249,10 +250,34 @@ fn transaction_lock(parent: &Path) -> io::Result<TransactionLock> {
     })
 }
 
-fn verify_version(path: &Path, expected: &str, scratch: &Path) -> io::Result<()> {
+pub(crate) fn restore_probe_signal_mask(command: &mut Command, previous: libc::sigset_t) {
+    // SAFETY: the post-fork hook uses only an async-signal-safe syscall,
+    // fixed captured data, and errno. The child does not retain the
+    // updater's temporary critical-section signal mask.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+}
+
+fn verify_version(
+    path: &Path,
+    expected: &str,
+    scratch: &Path,
+    previous_mask: Option<libc::sigset_t>,
+) -> io::Result<()> {
     // The downloaded executable is run only after verifying its authenticated release digest.
     let mut output = tempfile::tempfile_in(scratch)?;
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    if let Some(previous) = previous_mask {
+        restore_probe_signal_mask(&mut command, previous);
+    }
+    let mut child = command
         .env_clear()
         .current_dir(scratch)
         .arg("--version")
@@ -300,6 +325,12 @@ impl PreparedUpdate {
 
     pub fn target(&self) -> &Path {
         &self.path
+    }
+
+    pub fn activated_generation(&self) -> Option<String> {
+        self.activated
+            .as_ref()
+            .map(|meta| format!("{}:{}", meta.dev(), meta.ino()))
     }
 
     pub fn activate(&mut self) -> io::Result<()> {
@@ -376,12 +407,16 @@ impl Drop for PreparedUpdate {
     }
 }
 
-pub fn verify_installed(path: &Path, version: &str) -> io::Result<()> {
+pub fn verify_installed(
+    path: &Path,
+    version: &str,
+    previous_mask: libc::sigset_t,
+) -> io::Result<()> {
     check_target(path)?;
     let dir = path
         .parent()
         .ok_or_else(|| bad("Missing installation directory"))?;
-    verify_version(path, version, dir)
+    verify_version(path, version, dir, Some(previous_mask))
 }
 
 pub fn prepare_update(current: &Path, version: &str) -> io::Result<Option<PreparedUpdate>> {
@@ -466,7 +501,7 @@ fn prepare_with(
     binary.set_permissions(fs::Permissions::from_mode(before.mode() & 0o777))?;
     binary.sync_all()?;
     drop(binary);
-    verify_version(&candidate, next, pending.path())?;
+    verify_version(&candidate, next, pending.path(), None)?;
     Ok(Some(PreparedUpdate {
         path: current.to_owned(),
         pending: Some(pending),
