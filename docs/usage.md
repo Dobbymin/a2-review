@@ -1,0 +1,121 @@
+# Usage and dashboard
+
+[English](usage.md) | [한국어](usage.ko.md) | [README](../README.md)
+
+## 1. Prerequisites & Build
+
+- [GitHub CLI (`gh`)](https://cli.github.com/) **2.81+**
+- Recent stable Rust toolchain (Edition 2024); macOS or Linux for live reviews
+- For a live review, a trusted, working reviewer CLI for a family other than the tagged implementer (e.g., `claude`, `codex`, `gemini`, `agy`, or a custom CLI). The implementer's CLI need not be installed on the review host.
+
+```bash
+git clone https://github.com/Dobbymin/a2-review.git
+cd a2-review
+cargo build --release --locked
+./target/release/a2review
+```
+
+Optionally install the binary into your `PATH`:
+
+```bash
+cargo install --locked --path crates/a2review-cli
+# Confirm a2review is on PATH:
+a2review --help
+```
+
+## 2. First Run & Interactive TUI Dashboard
+
+Running `a2review` in an interactive terminal launches the fullscreen dashboard:
+
+- On first run, A2Review offers to open the GitHub browser login (`gh`) and lets you select repositories for the active `github.com` account. Filter by keyword, move with arrow keys, mark with `Space`, and save with `Enter` (or enter `owner/repo` manually).
+- Saving creates `~/.config/a2review/config.toml`; cancelling repository selection does not create this config.
+- Newly added repositories default to **`diff-only`** context. Connecting a repository does not start a reviewer immediately, but an **already running daemon** will pick up its PRs on the next poll. Before enabling private repositories, verify which reviewer CLIs are enabled and preview with **Dry-run Check**.
+
+### Dashboard Navigation
+
+| Key / Input | Action |
+| --- | --- |
+| `1` / `2` / `3` | Switch panes: **1 Repos**, **2 Stream**, **3 Menu** |
+| `Enter` / `Space` | Toggle the selected repository in **Repos**; run the selected action in **Menu** |
+| `j` / `k` or Arrow keys | Move / scroll |
+| `Ctrl-d` / `Ctrl-u` | Scroll 12 lines down / up |
+| `g` / `G` | Jump to top / bottom |
+| `m` | Release mouse capture for terminal text selection |
+| `Esc` / `s` | Stop active foreground stream |
+| `q` | Quit and restore terminal |
+
+- Switching tabs does not stop an active stream (keeps the latest 1,000 lines in memory).
+- Use `a2review --plain` for the line-oriented menu (also used automatically for redirected streams, CI, and `TERM=dumb`).
+- `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.
+- `a2review --json` is shorthand for `a2review status --json`.
+- **Interrupt behavior (macOS/Linux):** `Ctrl+C` stops foreground work or detaches from a background log stream. **Detaching does not stop the installed daemon.** Use **Daemon Stop** or `a2review daemon uninstall` to stop and unregister it.
+
+## 3. Authentication & Repository Management
+
+Authentication is delegated to `gh`; A2Review never requests, stores, or prints GitHub tokens.
+
+```bash
+# GitHub authentication (delegated to gh)
+a2review auth status               # active account; exits nonzero if unauthenticated
+a2review auth login                # browser login via gh
+a2review auth logout               # logs out of gh (affects other gh clients too)
+
+# Repository management (preserves unrelated TOML & comments)
+a2review repo list
+a2review repo add                  # interactive discovery, search, and multi-select
+a2review repo add owner/repo       # manual add (no gh login required)
+a2review repo disable owner/repo
+a2review repo enable owner/repo
+a2review repo remove owner/repo
+```
+
+When **adding a new repo**, opt in to pinned local Git evidence as follows. For an existing repo choose **저장소 관리 (Repository management) → Change review context**:
+
+```bash
+a2review repo add owner/repo \
+  --context-mode worktree-readonly \
+  --local-path "/absolute/path/to/checkout"
+```
+
+You can also create a starter config directly:
+
+```bash
+a2review init --repo owner/repo
+```
+
+Use `--config /path/to/config.toml` on any command to target an alternative config file.
+
+## 4. CLI Execution Modes
+
+The examples below assume one enabled repo; otherwise pass `--repo owner/repo` to `review` or `verify`. A dry run reads PR information via `gh` but does not execute the model/check or post a comment. A live review may use provider quota and post to GitHub.
+
+```bash
+# 1. Dry-run a single PR (prints target reviewer & plan without posting)
+a2review review 42 --dry-run
+a2review review 42 --repo owner/repo --dry-run
+
+# 2. Run a live review on a single PR (JSON output supported)
+a2review review 42
+a2review review 42 --json
+
+# 3. Foreground watch (reloads config between polls; Ctrl+C to stop)
+a2review watch --interval 60
+a2review watch --once --dry-run
+
+# 4. Background OS daemon (macOS launchd / Linux systemd --user)
+a2review daemon install --interval 60
+a2review daemon status
+a2review daemon uninstall
+
+# 5. Check the receipt for the current head; --require-docs disables the docs exception
+a2review verify 42
+a2review verify 42 --repo owner/repo --require-docs
+
+# 6. Inspect tracked reviews & daemon state
+a2review status
+a2review status --json
+```
+
+> **Note on foreground watch:** Disabling or removing a repository takes effect on the next poll, not a review already in progress. If `config.toml` becomes missing or invalid, `watch` stops rather than reusing stale permissions.
+
+For setup and logs, see the [daemon guide](daemon.md).
