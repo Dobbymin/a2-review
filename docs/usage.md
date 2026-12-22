@@ -67,7 +67,7 @@ The first screen groups the open PRs of your enabled repositories by state. The 
 - The PR list is read from GitHub when the dashboard opens, when a job started here ends, and every 60 seconds, up to 30 PRs per repository. A repository that cannot be read keeps its previous rows, with a notice below the list.
 - From 80 columns the list and the detail sit side by side; below that one is shown at a time.
 - Output of a running job appears in the lower part of the screen; `l` shows its latest 1,000 lines.
-- **리뷰어** (reviewers) in the settings shows whether each enabled CLI can be started. Run `a2review doctor --smoke` to check model sign-in too. Change reviewers in `config.toml`.
+- **리뷰어** (reviewers) in the settings shows whether each enabled CLI can be started. Run `a2review doctor --smoke` to check model sign-in too. Press `Enter` to switch a reviewer on or off; edit `config.toml` to add one or change its model.
 - `a2review --plain` prints a status summary and commands, then exits. Redirected streams, CI, and `TERM=dumb` do the same. The numbered menu of earlier versions is gone; the printed commands cover the same tasks.
 - `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.
 - `a2review --json` is shorthand for `a2review status --json`.

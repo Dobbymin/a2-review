@@ -14,7 +14,7 @@ use crate::{
     stream::{Capture, ShutdownSignals, shutdown_requested},
 };
 use a2review_core::{
-    config::{Config, set_repo_enabled},
+    config::{Config, set_repo_enabled, set_reviewer_enabled},
     daemon::{daemon_is_active, daemon_status, install_daemon, uninstall_daemon},
     doctor::{CheckSeverity, check_reviewer},
     engine::read_heartbeat,
@@ -679,10 +679,13 @@ impl<'a> Dashboard<'a> {
         changed
     }
     fn toggle(&mut self) -> Result<(), String> {
-        let Some((slug, enabled)) = self.state.repos.get(self.state.menu_index - MENU.len()) else {
-            return Err("리뷰어는 설정 파일(config.toml)에서 바꿉니다.".into());
-        };
-        set_repo_enabled(self.path, slug, !enabled).map_err(err)?;
+        let index = self.state.menu_index - MENU.len();
+        if let Some((slug, enabled)) = self.state.repos.get(index) {
+            set_repo_enabled(self.path, slug, !enabled).map_err(err)?;
+        } else if let Some(r) = self.state.reviewers.get(index - self.state.repos.len()) {
+            set_reviewer_enabled(self.path, &r.id, !r.enabled).map_err(err)?;
+            self.check_reviewers();
+        }
         self.reload();
         self.refresh_now();
         Ok(())

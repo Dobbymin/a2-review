@@ -54,7 +54,7 @@ const HELP: [(&str, &str); 16] = [
     ("o", "선택한 PR을 GitHub에서 열기"),
     ("r", "PR 목록 새로고침 (60초마다 자동)"),
     ("l", "전체 기록 (e: 전체·오류만·실행 출력)"),
-    (",", "설정: 저장소, 계정, 업데이트"),
+    (",", "설정: 저장소, 계정, 업데이트, 리뷰어"),
     ("x / Ctrl-c", "여기서 시작한 리뷰 중단"),
     ("m", "마우스 켜기·끄기 (끄면 텍스트 복사 가능)"),
     ("Ctrl-d / Ctrl-u", "반 페이지 이동"),
@@ -368,7 +368,7 @@ fn menu_help(state: &State) -> Vec<String> {
         format!("모델  {}", r.model),
         String::new(),
         match check.map(|(status, _)| status) {
-            _ if !r.enabled => "꺼져 있어 리뷰에 쓰지 않습니다.",
+            _ if !r.enabled => "꺼져 있어 리뷰에 쓰지 않습니다. Enter로 켜면 PR diff를 이 모델에 보낼 수 있습니다.",
             Some(CheckSeverity::Ok) => {
                 "CLI를 실행할 수 있습니다. 모델 로그인은 a2review doctor --smoke로 확인하세요."
             }
@@ -385,7 +385,10 @@ fn menu_help(state: &State) -> Vec<String> {
         text.push(format!("내용  {detail}"));
     }
     text.push(String::new());
-    text.push("리뷰어는 설정 파일(config.toml)에서 바꿉니다.".into());
+    if r.enabled {
+        text.push("Enter로 끕니다. 다음 리뷰부터 쓰지 않습니다.".into());
+    }
+    text.push("추가하거나 모델을 바꾸려면 설정 파일(config.toml)을 고치세요.".into());
     text
 }
 

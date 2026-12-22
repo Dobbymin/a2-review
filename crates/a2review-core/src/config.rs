@@ -626,12 +626,16 @@ impl ConfigEdit {
         if !table.contains_key("repos") {
             table.insert("repos", Item::ArrayOfTables(ArrayOfTables::new()));
         }
-        match table.get_mut("repos") {
+        self.tables("repos")
+    }
+
+    fn tables(&mut self, key: &str) -> Result<RepoTables<'_>> {
+        match self.doc.get_mut(key) {
             Some(Item::ArrayOfTables(tables)) => Ok(RepoTables::Tables(tables)),
             Some(Item::Value(Value::Array(tables))) => Ok(RepoTables::Inline(tables)),
-            _ => Err(A2ReviewError::Config(
-                "repos must be an array of repository tables".into(),
-            )),
+            _ => Err(A2ReviewError::Config(format!(
+                "{key} must be an array of tables"
+            ))),
         }
     }
 
@@ -808,13 +812,33 @@ fn update_repo(
 }
 
 pub fn set_repo_enabled(path: &Path, slug: &str, enabled: bool) -> Result<bool> {
-    update_repo(path, slug, |table| {
-        if table.get("enabled").and_then(Item::as_bool).unwrap_or(true) == enabled {
-            return false;
+    update_repo(path, slug, |table| set_enabled(table, enabled))
+}
+
+fn set_enabled(table: &mut dyn TableLike, enabled: bool) -> bool {
+    if table.get("enabled").and_then(Item::as_bool).unwrap_or(true) == enabled {
+        return false;
+    }
+    set_value(table, "enabled", Value::from(enabled));
+    true
+}
+
+/// Reviewer ids are unique and case-sensitive; loading the config checks that.
+pub fn set_reviewer_enabled(path: &Path, id: &str, enabled: bool) -> Result<bool> {
+    let mut edit = ConfigEdit::required(path, false)?;
+    let mut tables = edit.tables("reviewers")?;
+    for index in 0..tables.len() {
+        if let Some(table) = tables.get_mut(index)
+            && table.get("id").and_then(Item::as_str) == Some(id)
+        {
+            let changed = set_enabled(table, enabled);
+            if changed {
+                edit.persist()?;
+            }
+            return Ok(changed);
         }
-        set_value(table, "enabled", Value::from(enabled));
-        true
-    })
+    }
+    Err(A2ReviewError::Config(format!("reviewer {id} not found")))
 }
 
 /// Switches context mode, keeping a configured local path unless a replacement is given.
@@ -1090,6 +1114,27 @@ repo = 'Org/Two'
         assert!(raw.ends_with("# eof note\n"));
         assert!(remove_repo(&path, "Org/Two").unwrap());
         assert!(Config::load(&path).unwrap().repos.is_empty());
+    }
+
+    #[test]
+    fn reviewer_switch_changes_only_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let profile = "adapter = 'custom'\nfamily = 'gpt'\nmodel = 'm'\n";
+        let original = format!(
+            "# note\n[[reviewers]] # first\nid = 'a'\n{profile}enabled = true # why\n\n[[reviewers]]\nid = 'b'\n{profile}"
+        );
+        fs::write(&path, &original).unwrap();
+        assert!(set_reviewer_enabled(&path, "a", false).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("enabled = true", "enabled = false")
+        );
+        assert!(!set_reviewer_enabled(&path, "b", true).unwrap());
+        assert!(set_reviewer_enabled(&path, "b", false).unwrap());
+        let reviewers = Config::load(&path).unwrap().reviewers;
+        assert!(reviewers.iter().all(|r| !r.enabled));
+        assert!(set_reviewer_enabled(&path, "A", true).is_err());
     }
 
     #[test]
