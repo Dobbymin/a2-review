@@ -10,7 +10,7 @@ use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const ENABLE_NOTICE: &str = "A running daemon can review newly enabled repositories on its next poll, share PR diffs with configured reviewers, and post reviews to GitHub.";
+const ENABLE_NOTICE: &str = "자동 리뷰가 켜져 있으면 다음 점검부터 이 저장소의 PR diff를 설정된 리뷰어에게 보내고 결과를 GitHub에 올립니다.";
 
 #[derive(Subcommand)]
 pub(crate) enum RepoAction {
@@ -221,13 +221,13 @@ fn filter_repos(discovered: &[String], connected: &[RepoConfig], keyword: &str) 
 
 fn manual_repo() -> Result<Option<String>, String> {
     let input = Input::<String>::new()
-        .with_prompt("owner/repo (Enter to cancel)")
+        .with_prompt("owner/repo (빈칸으로 Enter: 취소)")
         .allow_empty(true)
         .validate_with(|value: &String| {
             if value.trim().is_empty() || is_repo_slug(value.trim()) {
                 Ok(())
             } else {
-                Err("Use owner/repo, not a URL.")
+                Err("URL이 아니라 owner/repo 형식으로 입력하세요.")
             }
         });
     let Some(value) = prompt_result(input.interact_text().map(Some), "read repository name")?
@@ -240,15 +240,13 @@ fn manual_repo() -> Result<Option<String>, String> {
 
 fn discover_repos(discovered: &[String], connected: &[RepoConfig]) -> Result<Vec<String>, String> {
     if filter_repos(discovered, connected, "").is_empty() {
-        println!(
-            "No unconnected repositories were returned. You can still enter owner/repo manually."
-        );
+        println!("새로 연결할 저장소를 찾지 못했습니다. owner/repo를 직접 입력할 수 있습니다.");
         return Ok(Vec::new());
     }
 
     loop {
         let input = Input::<String>::new()
-            .with_prompt("Repository keyword (Enter for all)")
+            .with_prompt("저장소 검색어 (Enter: 전체)")
             .allow_empty(true);
         let Some(keyword) = prompt_result(input.interact_text().map(Some), "read search keyword")?
         else {
@@ -256,14 +254,14 @@ fn discover_repos(discovered: &[String], connected: &[RepoConfig]) -> Result<Vec
         };
         let candidates = filter_repos(discovered, connected, &keyword);
         if candidates.is_empty() {
-            println!("No matching repositories.");
-            if choose("Search again?", &["Try another keyword", "Back"])? == Some(0) {
+            println!("일치하는 저장소가 없습니다.");
+            if choose("다시 검색할까요?", &["다른 검색어", "뒤로"])? == Some(0) {
                 continue;
             }
             return Ok(Vec::new());
         }
         let picker = MultiSelect::new()
-            .with_prompt("↑/↓ navigate · Space select · Enter add · Esc back")
+            .with_prompt("↑/↓ 이동 · Space 선택 · Enter 추가 · Esc 뒤로")
             .items(&candidates)
             .max_length(12);
         let selected =
@@ -277,16 +275,12 @@ fn discover_repos(discovered: &[String], connected: &[RepoConfig]) -> Result<Vec
 
 pub(crate) fn add_interactively(path: &Path, gh: &GhClient) -> Result<(), String> {
     let connected = load_repos(path)?;
-    println!("Connected repositories are enabled by default. {ENABLE_NOTICE}");
+    println!("연결한 저장소는 바로 켜집니다. {ENABLE_NOTICE}");
     let mut discovered = None;
     loop {
         let selected = match choose(
-            "Connect repositories",
-            &[
-                "Search GitHub repositories",
-                "Enter owner/repo manually",
-                "Back",
-            ],
+            "저장소 연결",
+            &["GitHub에서 검색", "owner/repo 직접 입력", "뒤로"],
         )? {
             Some(0) => {
                 if discovered.is_none() {
@@ -294,7 +288,7 @@ pub(crate) fn add_interactively(path: &Path, gh: &GhClient) -> Result<(), String
                         Ok(repos) => discovered = Some(repos),
                         Err(err) => {
                             eprintln!(
-                                "Could not list GitHub repositories: {err}. You can enter owner/repo manually."
+                                "GitHub 저장소 목록을 읽지 못했습니다: {err}. owner/repo를 직접 입력할 수 있습니다."
                             );
                             continue;
                         }
@@ -328,7 +322,7 @@ fn checkout_path(entered: &str) -> Option<PathBuf> {
 fn edit_context(path: &Path, repo: &RepoConfig) -> Result<(), String> {
     // Start at the current mode so pressing Enter doesn't expand access.
     let picker = Select::new()
-        .with_prompt(format!("Review context for {}", repo.repo))
+        .with_prompt(format!("{}의 리뷰 방식", repo.repo))
         .items(["diff-only", "worktree-readonly"])
         .default(usize::from(
             repo.context_mode == ContextMode::WorktreeReadonly,
@@ -339,7 +333,7 @@ fn edit_context(path: &Path, repo: &RepoConfig) -> Result<(), String> {
 
     let (context_mode, local_path) = if index == 1 {
         let input = Input::<String>::new()
-            .with_prompt("Local checkout path (absolute or ~/...; Enter with no path to cancel)")
+            .with_prompt("로컬 저장소 경로 (절대 경로나 ~/..., 빈칸으로 Enter: 취소)")
             .allow_empty(true);
         let input = match repo.local_path.as_ref().and_then(|p| p.to_str()) {
             Some(existing) => input.with_initial_text(existing.to_owned()),
@@ -383,13 +377,13 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
     let repos = cfg.as_ref().map_or(&[][..], |cfg| cfg.repos.as_slice());
     show_repos(repos);
     let Some(action) = choose(
-        "Manage connected repositories",
+        "연결된 저장소 관리",
         &[
-            "Add repositories",
-            "Remove repository",
-            "Enable/disable repository",
-            "Change review context",
-            "Back",
+            "저장소 추가",
+            "저장소 삭제",
+            "켜기·끄기",
+            "리뷰 방식 바꾸기",
+            "뒤로",
         ],
     )?
     else {
@@ -404,19 +398,19 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     if repos.is_empty() {
-        println!("Connect a repository first.");
+        println!("먼저 저장소를 연결하세요.");
         return Ok(());
     }
 
     let labels: Vec<_> = repos.iter().map(repo_label).collect();
-    let Some(index) = choose("Choose a repository", &labels)? else {
+    let Some(index) = choose("저장소 선택", &labels)? else {
         return Ok(());
     };
     let repo = &repos[index];
     match action {
         1 => {
             let confirm = Confirm::new()
-                .with_prompt(format!("Remove {} from A2Review?", repo.repo))
+                .with_prompt(format!("{}를 A2Review에서 삭제할까요?", repo.repo))
                 .default(false);
             if prompt_result(confirm.interact_opt(), "confirm repository removal")? == Some(true) {
                 remove(path, &repo.repo)?;
@@ -426,7 +420,7 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
         2 => {
             println!("{ENABLE_NOTICE}");
             let confirm = Confirm::new()
-                .with_prompt(format!("Enable reviews for {}?", repo.repo))
+                .with_prompt(format!("{}의 리뷰를 켤까요?", repo.repo))
                 .default(false);
             if prompt_result(confirm.interact_opt(), "confirm review activation")? == Some(true) {
                 change_enabled(path, &repo.repo, true)?;

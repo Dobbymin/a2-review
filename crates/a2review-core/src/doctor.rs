@@ -51,7 +51,8 @@ fn safe_version_token(raw: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn check_reviewer(profile: &ReviewerProfile, smoke: bool, state_dir: &Path) -> DoctorCheck {
+/// Without `smoke` this only starts the CLI for its version and calls no model.
+pub fn check_reviewer(profile: &ReviewerProfile, smoke: bool, state_dir: &Path) -> DoctorCheck {
     check_reviewer_with_timeout(profile, smoke, state_dir, VERSION_CHECK_TIMEOUT)
 }
 

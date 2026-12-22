@@ -4,9 +4,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -36,7 +36,6 @@ case "$*" in
     printf '%s\n' '[[{"full_name":"fixture-org/pick-alpha"},{"full_name":"fixture-org/no-match"}],[{"full_name":"fixture-user/pick-beta"}]]'
     ;;
   'pr list '*)
-    printf '%s\n' "$PPID" > "$WATCH_PID"
     printf '%s\n' '[]'
     ;;
   *)
@@ -113,14 +112,6 @@ case "$2" in
 esac
 "#;
 
-const LOG_STREAM: &str = r#"#!/bin/sh
-printf '%s %s\n' "$0" "$*" >> "$CALLS"
-printf '%s\n' "$$" > "$STREAM_PID"
-printf 'fixture daemon stream is open\n'
-# Bound this fixture even if a regression leaves the log process running.
-exec /bin/sleep 20
-"#;
-
 struct Fixture {
     temp: PathBuf,
     _children: MutexGuard<'static, ()>,
@@ -152,8 +143,6 @@ impl Fixture {
         f.stub("id", "#!/bin/sh\n[ \"$1\" = -u ] && printf '501\\n'\n");
         f.stub("launchctl", LAUNCHCTL);
         f.stub("systemctl", SYSTEMCTL);
-        f.stub("tail", LOG_STREAM);
-        f.stub("journalctl", LOG_STREAM);
         fs::write(f.temp.join("auth"), "logged-in\n").unwrap();
         f
     }
@@ -191,9 +180,7 @@ impl Fixture {
             .env("LC_ALL", "POSIX")
             .env("CALLS", self.temp.join("calls"))
             .env("AUTH_STATE", self.temp.join("auth"))
-            .env("DAEMON_STATE", self.temp.join("daemon"))
-            .env("STREAM_PID", self.temp.join("stream-pid"))
-            .env("WATCH_PID", self.temp.join("watch-pid"));
+            .env("DAEMON_STATE", self.temp.join("daemon"));
         cmd
     }
 
@@ -207,32 +194,6 @@ impl Fixture {
 
     fn calls(&self) -> String {
         fs::read_to_string(self.temp.join("calls")).unwrap_or_default()
-    }
-
-    fn menu(&self, input: &[u8]) -> String {
-        let mut child = self
-            .command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "menu did not exit:\nstdout: {}\nstderr: {}\ncalls: {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                    self.calls(),
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        must_succeed(child.wait_with_output().unwrap())
     }
 
     fn menu_config(&self) {
@@ -352,56 +313,59 @@ fn repo_commands_preserve_config_and_support_no_auth_manual_add() {
     }
 }
 
-#[test]
-fn inactive_daemon_stop_and_dry_run_return_to_refreshed_menu() {
-    let f = Fixture::new();
-    f.menu_config();
-    let stdout = f.menu(b"5\n4\nq\n");
-    assert_eq!(stdout.matches("선택: ").count(), 3, "{stdout}");
-    assert_eq!(
-        stdout.matches("GitHub: @fixture-user").count(),
-        3,
-        "{stdout}"
-    );
-    let calls = f.calls();
-    assert!(
-        calls.contains("gh pr list --repo fixture-user/menu"),
-        "{calls}"
-    );
-    assert_eq!(calls.matches("gh auth status").count(), 3, "{calls}");
-    assert!(!calls.contains("launchctl bootout"), "{calls}");
-    assert!(!calls.contains(" disable "), "{calls}");
+/// Must finish on its own: a closed stdin or a script cannot answer a prompt.
+fn summary(f: &Fixture, args: &[&str]) -> String {
+    let stdout = f.ok(args);
+    assert!(!f.calls().contains("gh auth login"), "{}", f.calls());
+    assert!(!f.calls().contains("gh pr "), "{}", f.calls());
+    assert!(!f.calls().contains("bootstrap"), "{}", f.calls());
+    stdout
 }
 
 #[test]
-fn missing_gh_shows_install_guidance_without_onboarding() {
+fn plain_and_noninteractive_runs_print_status_and_commands() {
     let f = Fixture::new();
-    fs::remove_file(f.temp.join("bin").join("gh")).unwrap();
-    let stdout = f.menu(b"q\n");
-    assert!(stdout.contains("https://cli.github.com/"), "{stdout}");
-    assert!(
-        !stdout.contains("브라우저에서 GitHub에 로그인할까요?"),
-        "{stdout}"
-    );
-    assert!(!f.config().exists());
+    fs::write(
+        f.config(),
+        concat!(
+            "[[repos]]\nrepo = \"fixture-user/on\"\n",
+            "[[repos]]\nrepo = \"fixture-user/off\"\nenabled = false\n",
+            "[[reviewers]]\nid = \"fixture-model\"\nadapter = \"custom\"\nfamily = \"gpt\"\nmodel = \"m1\"\n",
+        ),
+    )
+    .unwrap();
+    // `output()` leaves no terminal, with and without the flag.
+    for args in [&["--plain"][..], &[][..]] {
+        let stdout = summary(&f, args);
+        for text in [
+            "GitHub: @fixture-user",
+            "저장소: fixture-user/on, fixture-user/off (꺼짐)",
+            "리뷰어: fixture-model (m1)",
+            "자동 리뷰: ○ 꺼짐",
+            "a2review daemon install",
+        ] {
+            assert!(stdout.contains(text), "{text}\n{stdout}");
+        }
+        assert!(!stdout.contains("FAKE_SECRET_DO_NOT_PRINT"), "{stdout}");
+    }
+    fs::write(f.config(), "repos = [\n").unwrap();
+    assert!(!f.run(&["--plain"]).status.success());
 }
 
 #[test]
-fn declining_login_skips_onboarding_and_does_not_repeat_prompt() {
+fn plain_summary_guides_setup_without_starting_it() {
     let f = Fixture::new();
     fs::write(f.temp.join("auth"), "logged-out\n").unwrap();
-    let stdout = f.menu(b"n\n5\nq\n");
-    assert_eq!(
-        stdout
-            .matches("브라우저에서 GitHub에 로그인할까요?")
-            .count(),
-        1,
+    let stdout = summary(&f, &["--plain"]);
+    assert!(
+        stdout.contains("미로그인 (a2review auth login)"),
         "{stdout}"
     );
-    assert_eq!(stdout.matches("선택: ").count(), 2, "{stdout}");
+    assert!(stdout.contains("저장소: 없음"), "{stdout}");
+    fs::remove_file(f.temp.join("bin/gh")).unwrap();
+    let stdout = summary(&f, &["--plain"]);
+    assert!(stdout.contains("https://cli.github.com/"), "{stdout}");
     assert!(!f.config().exists());
-    assert!(!f.calls().contains("gh auth login"), "{}", f.calls());
-    assert!(!f.calls().contains("gh api "), "{}", f.calls());
 }
 
 struct Terminal {
@@ -409,13 +373,10 @@ struct Terminal {
     child: Child,
     buffer: Vec<u8>,
     cursor: usize,
-    owned_group: Option<libc::pid_t>,
 }
 
 impl Terminal {
     fn start(mut cmd: Command) -> Self {
-        // These scenarios exercise the original line-oriented interactive menu.
-        cmd.arg("--plain");
         let mut master = -1;
         let mut slave = -1;
         let mut window = libc::winsize {
@@ -474,7 +435,6 @@ impl Terminal {
             child: cmd.spawn().unwrap(),
             buffer: Vec::new(),
             cursor: 0,
-            owned_group: None,
         }
     }
 
@@ -537,35 +497,6 @@ impl Terminal {
         }
     }
 
-    fn pid(&self) -> libc::pid_t {
-        self.child.id().try_into().unwrap()
-    }
-
-    fn observe_owned_group(&mut self, path: &std::path::Path) -> libc::pid_t {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let raw = loop {
-            match fs::read_to_string(path) {
-                Ok(text) if !text.trim().is_empty() => break text,
-                _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                Err(e) => panic!("timed out waiting for {}: {e}", path.display()),
-                Ok(_) => panic!("timed out waiting for non-empty {}", path.display()),
-            }
-        };
-        let pid = raw.trim().parse().unwrap();
-        assert!(pid > 0 && pid != self.pid());
-        // SAFETY: only queries the process reported by the owned fixture.
-        assert_eq!(unsafe { libc::getsid(pid) }, self.pid());
-        // SAFETY: its independently launched process group must match its PID.
-        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
-        self.owned_group = Some(pid);
-        pid
-    }
-
-    fn signal(&self, signal: libc::c_int) {
-        // SAFETY: sends a signal to the exact positive PID spawned by this test.
-        assert_eq!(unsafe { libc::kill(self.pid(), signal) }, 0);
-    }
-
     fn wait_exit(&mut self) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -583,25 +514,10 @@ impl Terminal {
             thread::sleep(Duration::from_millis(10));
         }
     }
-
-    fn quit(mut self) {
-        self.send(b"q\n");
-        let status = self.wait_exit();
-        assert!(status.success(), "a2review exit: {status}");
-    }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if let Some(pid) = self.owned_group {
-            // SAFETY: clean up on test failure only if the group is still in the
-            // isolated session created for this fixture, never the test's session.
-            unsafe {
-                if libc::getsid(pid) == self.pid() && libc::getpgid(pid) == pid {
-                    libc::killpg(pid, libc::SIGKILL);
-                }
-            }
-        }
         drop(self.master.take()); // unblocks a Darwin PTY exit even on assertion failures
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -617,16 +533,17 @@ fn first_run_onboards_via_filtered_multi_select() {
     terminal.wait_for("브라우저에서 GitHub에 로그인할까요? [y/N]: ");
     assert!(!config.exists());
     terminal.send(b"y\r");
-    terminal.wait_for("Search GitHub repositories");
+    terminal.wait_for("GitHub에서 검색");
     terminal.send(b"\r");
-    terminal.wait_for("Repository keyword");
+    terminal.wait_for("저장소 검색어");
     terminal.send(b"pick-\r");
     let screen = terminal.wait_for("fixture-user/pick-beta");
     assert!(screen.contains("fixture-org/pick-alpha"), "{screen}");
     assert!(!screen.contains("fixture-org/no-match"), "{screen}");
     terminal.send(b" \x1b[B \r");
-    terminal.wait_for("선택: ");
-    terminal.quit();
+    terminal.wait_for("\x1b[?1049h");
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
 
     let cfg = a2review_core::config::Config::load(&config).unwrap();
     let names: Vec<_> = cfg.repos.iter().map(|repo| repo.repo.as_str()).collect();
@@ -640,78 +557,42 @@ fn first_run_onboards_via_filtered_multi_select() {
 }
 
 #[test]
-fn ctrl_c_returns_to_menu_without_stopping_background_daemon() {
-    let f = Fixture::new();
-    f.menu_config();
-    let mut terminal = Terminal::start(f.command());
-    terminal.wait_for("선택: ");
-    terminal.send(b"1\r");
-    terminal.wait_for("Foreground watch started");
-    terminal.send(b"\x03");
-    terminal.wait_for("선택: ");
-
-    terminal.send(b"2\r");
-    terminal.wait_for("fixture daemon stream is open");
-    let before_detach = f.calls();
-    let pid: libc::pid_t = fs::read_to_string(f.temp.join("stream-pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(pid > 0);
-    terminal.send(b"\x03");
-    terminal.wait_for("선택: ");
-    terminal.quit();
-
-    let after_detach = f.calls();
-    assert!(f.temp.join("daemon").exists(), "{after_detach}");
-    let detach_calls = after_detach.strip_prefix(&before_detach).unwrap();
-    assert!(!detach_calls.contains("bootout"), "{detach_calls}");
-    assert!(!detach_calls.contains(" disable "), "{detach_calls}");
-    assert!(!detach_calls.contains(" stop "), "{detach_calls}");
-    // SAFETY: a signal of 0 only checks existence of the just-launched fixture pid.
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        -1,
-        "log fixture survived detach"
-    );
-    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-}
-
-#[test]
-fn interactive_repository_context_toggle_and_removal_return_to_menu() {
+fn repository_dialog_changes_context_toggles_and_removes() {
     let f = Fixture::new();
     f.menu_config();
     let checkout = f.temp.join("local checkout");
     fs::create_dir(&checkout).unwrap();
 
     let original = fs::read_to_string(f.config()).unwrap();
-    let mut terminal = Terminal::start(f.command());
-    terminal.wait_for("선택: ");
-    terminal.send(b"6\r");
-    terminal.wait_for("Change review context");
+    let open = || {
+        let mut cmd = f.command();
+        cmd.args(["tui-dialog", "repos"]);
+        Terminal::start(cmd)
+    };
+    let mut terminal = open();
+    terminal.wait_for("리뷰 방식 바꾸기");
     // The prompt draws before it enables raw input. In canonical mode
     // Ctrl+C sends a signal instead of reaching the selector as a key.
     terminal.wait_for_raw_input();
     terminal.send(b"\x03");
-    let returned = terminal.wait_for("선택: ");
-    assert!(!returned.contains("오류:"), "{returned}");
+    assert!(terminal.wait_exit().success());
+    let returned = String::from_utf8_lossy(&terminal.buffer);
     assert!(
         returned.contains("\x1b[?25h"),
         "cursor not restored: {returned:?}"
     );
     assert_eq!(fs::read_to_string(f.config()).unwrap(), original);
 
-    terminal.send(b"6\r");
-    terminal.wait_for("Change review context");
+    let mut terminal = open();
+    terminal.wait_for("리뷰 방식 바꾸기");
     terminal.send(b"\x1b[B\x1b[B\x1b[B\r");
     terminal.wait_for("fixture-user/menu [enabled] diff-only");
     terminal.send(b"\r");
     terminal.wait_for("worktree-readonly");
     terminal.send(b"\x1b[B\r");
-    terminal.wait_for("Local checkout path");
+    terminal.wait_for("로컬 저장소 경로");
     terminal.send(format!("  {}  \r", checkout.display()).as_bytes());
-    terminal.wait_for("선택: ");
+    assert!(terminal.wait_exit().success());
     let cfg = a2review_core::config::Config::load(&f.config()).unwrap();
     assert_eq!(
         cfg.repos[0].context_mode,
@@ -719,73 +600,25 @@ fn interactive_repository_context_toggle_and_removal_return_to_menu() {
     );
     assert_eq!(cfg.repos[0].local_path.as_deref(), Some(checkout.as_path()));
 
-    terminal.send(b"6\r");
-    terminal.wait_for("Change review context");
+    let mut terminal = open();
+    terminal.wait_for("리뷰 방식 바꾸기");
     terminal.send(b"\x1b[B\x1b[B\r");
     terminal.wait_for("fixture-user/menu [enabled] worktree-readonly");
     terminal.send(b"\r");
-    terminal.wait_for("선택: ");
+    assert!(terminal.wait_exit().success());
     let cfg = a2review_core::config::Config::load(&f.config()).unwrap();
     assert!(!cfg.repos[0].enabled);
 
-    terminal.send(b"6\r");
-    terminal.wait_for("Remove repository");
+    let mut terminal = open();
+    terminal.wait_for("저장소 삭제");
     terminal.send(b"\x1b[B\r");
     terminal.wait_for("fixture-user/menu [disabled] worktree-readonly");
     terminal.send(b"\r");
-    terminal.wait_for("Remove fixture-user/menu from A2Review?");
+    terminal.wait_for("fixture-user/menu를 A2Review에서 삭제할까요?");
     terminal.send(b"y\r");
-    terminal.wait_for("선택: ");
-    terminal.quit();
+    assert!(terminal.wait_exit().success());
     let cfg = a2review_core::config::Config::load(&f.config()).unwrap();
     assert!(cfg.repos.is_empty());
-}
-
-#[test]
-fn termination_cleans_owned_streams_without_stopping_daemon() {
-    for (signal, option, ready, pid_path) in [
-        (
-            libc::SIGTERM,
-            b"1\r",
-            "Foreground watch started",
-            "watch-pid",
-        ),
-        (
-            libc::SIGHUP,
-            b"2\r",
-            "fixture daemon stream is open",
-            "stream-pid",
-        ),
-    ] {
-        let f = Fixture::new();
-        f.menu_config();
-        fs::write(f.temp.join("daemon"), "already active\n").unwrap();
-        let mut terminal = Terminal::start(f.command());
-        terminal.wait_for("선택: ");
-        terminal.send(option);
-        terminal.wait_for(ready);
-        let owned_pid = terminal.observe_owned_group(&f.temp.join(pid_path));
-        let before = f.calls();
-
-        terminal.signal(signal);
-        let status = terminal.wait_exit();
-        assert!(
-            status.signal() == Some(signal) || status.code() == Some(128 + signal),
-            "signal {signal}: {status}",
-        );
-        // SAFETY: signal 0 checks only the exact, previously observed fixture PID.
-        assert_eq!(unsafe { libc::kill(owned_pid, 0) }, -1, "stream survived");
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-        assert_eq!(
-            fs::read_to_string(f.temp.join("daemon")).unwrap(),
-            "already active\n"
-        );
-        assert_eq!(
-            f.calls(),
-            before,
-            "terminating the UI invoked another command"
-        );
-    }
 }
 
 #[test]
@@ -814,7 +647,6 @@ fn watch_reloads_repo_edits_and_exits_without_using_stale_config() {
     let mut alternate = f.command_for_default_path();
     alternate
         .env("CALLS", &missing_calls)
-        .env("WATCH_PID", f.temp.join("another-watch-pid"))
         .arg("--config")
         .arg(&missing_config)
         .args(["watch", "--dry-run", "--verbose", "--interval", "5"]);

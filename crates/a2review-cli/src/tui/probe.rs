@@ -11,6 +11,8 @@ pub(crate) enum Probe {
     Inspect,
     /// Prints one line per open PR instead of a single value.
     Prs,
+    /// Whether each enabled reviewer CLI can be used.
+    Reviewers,
     EnsureDaemon,
     StopDaemon,
 }
@@ -19,6 +21,9 @@ impl Probe {
     pub(crate) fn execute(self, path: &Path) -> Result<Value, String> {
         if matches!(self, Self::Prs) {
             return prs::print_open_prs(path).map(|()| Value::Null);
+        }
+        if matches!(self, Self::Reviewers) {
+            return reviewers(path);
         }
         if matches!(self, Self::StopDaemon) {
             return uninstall_daemon().map(Value::String).map_err(err);
@@ -50,8 +55,34 @@ impl Probe {
     }
 }
 
+/// The result must fit one 4,096-byte line, so long details are cut.
+fn reviewers(path: &Path) -> Result<Value, String> {
+    let Some(cfg) = Config::load_optional(path).map_err(err)? else {
+        return Ok(json!([]));
+    };
+    let checks = std::thread::scope(|scope| {
+        let running: Vec<_> = cfg
+            .reviewers
+            .iter()
+            .filter(|r| r.enabled)
+            .take(10)
+            .map(|r| (r, scope.spawn(|| check_reviewer(r, false, &cfg.state_dir))))
+            .collect();
+        running
+            .into_iter()
+            .filter_map(|(r, check)| {
+                let check = check.join().ok()?;
+                let detail: String = state::clean(&check.detail).chars().take(120).collect();
+                Some(json!([r.id, check.status, detail]))
+            })
+            .collect()
+    });
+    Ok(Value::Array(checks))
+}
+
 pub(super) enum After {
     Inspect(bool),
+    Reviewers,
     /// Automatic review was switched on (or off).
     Daemon(bool),
 }
