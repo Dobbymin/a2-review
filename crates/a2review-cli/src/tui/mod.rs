@@ -1,4 +1,4 @@
-//! Full-screen UI; the old line menu and all explicit subcommands stay independent.
+//! Full-screen UI. Every action here is also an explicit subcommand.
 mod foreground;
 mod probe;
 mod prs;
@@ -16,6 +16,7 @@ use crate::{
 use a2review_core::{
     config::{Config, set_repo_enabled},
     daemon::{daemon_is_active, daemon_status, install_daemon, uninstall_daemon},
+    doctor::{CheckSeverity, check_reviewer},
     engine::read_heartbeat,
     events::{EventFilter, read_events},
     github::{AuthStatus, GhClient},
@@ -31,18 +32,19 @@ use crossterm::{
 };
 use prs::Primary;
 use ratatui::{Terminal, backend::CrosstermBackend};
-use state::{Action, Confirm, MENU, State, View};
+use state::{Action, Confirm, MENU, Reviewer, State, View};
 use std::{
     io::{self, IsTerminal, Stdout},
     panic,
     path::Path,
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, ExitStatus},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
+pub(crate) use widgets::layout::short_daemon;
 
 pub(crate) fn interactive() -> bool {
     io::stdin().is_terminal()
@@ -110,12 +112,25 @@ impl Screen {
             self.enter(mouse).map_err(err)?;
         }
         match outcome {
-            Ok(status) if status.success() => Ok(()),
+            Ok(status) if status.success() || interrupted(status) => Ok(()),
             Ok(status) => Err(format!("대화 작업이 완료되지 않았습니다 ({status}).")),
             Err(e) => Err(e.to_string()),
         }
     }
 }
+/// Ctrl+C in a dialog cancels it; dialoguer raises SIGINT on that key.
+fn interrupted(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGINT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.leave();
@@ -178,6 +193,8 @@ struct Dashboard<'a> {
     /// Last diagnostic of the running review, shown if it fails.
     capture_error: String,
     pending: Option<Pending>,
+    /// Reviewer check for the settings screen, beside any other job.
+    checking: Option<Pending>,
     onboard: bool,
     board: prs::Board,
     refresh: Option<prs::Refresh>,
@@ -200,6 +217,7 @@ impl<'a> Dashboard<'a> {
             target: String::new(),
             capture_error: String::new(),
             pending: None,
+            checking: None,
             onboard: false,
             board: prs::Board::default(),
             refresh: None,
@@ -384,6 +402,16 @@ impl<'a> Dashboard<'a> {
             .flat_map(|c| &c.repos)
             .map(|r| (r.repo.clone(), r.enabled))
             .collect();
+        self.state.reviewers = cfg
+            .into_iter()
+            .flat_map(|c| &c.reviewers)
+            .map(|r| Reviewer {
+                id: r.id.clone(),
+                model: r.model.clone(),
+                family: r.family.to_string(),
+                enabled: r.enabled,
+            })
+            .collect();
     }
     /// Local files only: review state, events and the last poll time.
     fn reload(&mut self) {
@@ -541,6 +569,33 @@ impl<'a> Dashboard<'a> {
         Ok(())
     }
 
+    fn check_reviewers(&mut self) {
+        match Pending::start(self.path, Probe::Reviewers, After::Reviewers) {
+            Ok(pending) => self.checking = Some(pending),
+            Err(e) => self.message(&e),
+        }
+        self.state.checking_reviewers = self.checking.is_some();
+    }
+
+    fn poll_reviewers(&mut self) -> bool {
+        let Some(done) = self.checking.as_mut().and_then(Pending::poll) else {
+            return false;
+        };
+        self.checking = None;
+        self.state.checking_reviewers = false;
+        type Checks = Vec<(String, CheckSeverity, String)>;
+        match done.and_then(|value| serde_json::from_value::<Checks>(value).map_err(err)) {
+            Ok(checks) => {
+                self.state.reviewer_checks = checks
+                    .into_iter()
+                    .map(|(id, status, detail)| (id, (status, detail)))
+                    .collect();
+            }
+            Err(e) => self.message(&format!("리뷰어 상태를 확인하지 못했습니다: {e}")),
+        }
+        true
+    }
+
     fn poll_probe(&mut self) -> bool {
         let Some(done) = self.pending.as_mut().and_then(Pending::poll) else {
             return false;
@@ -559,6 +614,7 @@ impl<'a> Dashboard<'a> {
                     self.state.daemon = daemon;
                     self.onboard = first && offer;
                 }
+                After::Reviewers => {}
                 After::Daemon(on) => {
                     if let Some(detail) = value.as_str() {
                         self.state.push_line(detail);
@@ -623,11 +679,12 @@ impl<'a> Dashboard<'a> {
         changed
     }
     fn toggle(&mut self) -> Result<(), String> {
-        if let Some((slug, enabled)) = self.state.repos.get(self.state.menu_index - MENU.len()) {
-            set_repo_enabled(self.path, slug, !enabled).map_err(err)?;
-            self.reload();
-            self.refresh_now();
-        }
+        let Some((slug, enabled)) = self.state.repos.get(self.state.menu_index - MENU.len()) else {
+            return Err("리뷰어는 설정 파일(config.toml)에서 바꿉니다.".into());
+        };
+        set_repo_enabled(self.path, slug, !enabled).map_err(err)?;
+        self.reload();
+        self.refresh_now();
         Ok(())
     }
     fn poll_update(&mut self) -> bool {
@@ -758,6 +815,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     let mut last_reload = Instant::now();
     while !shutdown_requested() {
         draw |= app.poll_probe();
+        draw |= app.poll_reviewers();
         draw |= app.poll_update();
         if let Some(replacement) = binary.replacement_generation()
             && app.rejected_update.as_deref() != Some(&replacement)
@@ -817,6 +875,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         };
+        let settings = app.state.view == View::Menu;
         let action = match input {
             Event::Key(key) => app.state.key(key),
             Event::Mouse(mouse) => app.state.click(mouse),
@@ -824,6 +883,9 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             _ => continue,
         };
         draw = true;
+        if app.state.view == View::Menu && (!settings || action == Action::Refresh) {
+            app.check_reviewers();
+        }
         match action {
             Action::Quit | Action::Stop if app.updater.is_some() => {
                 app.message("업데이트가 끝날 때까지 기다려 주세요.");

@@ -1,7 +1,7 @@
-//! The dashboard re-reads configuration, credentials and service state after every action.
-use crate::{AuthAction, log_line, repos, stream::Streams};
+//! Account handling and the status summary printed instead of the dashboard.
+use crate::{AuthAction, tui};
 use a2review_core::config::Config;
-use a2review_core::daemon::{daemon_is_active, daemon_status, install_daemon, uninstall_daemon};
+use a2review_core::daemon::daemon_status;
 use a2review_core::github::{AuthStatus, GhClient};
 use std::io::{self, Write};
 use std::path::Path;
@@ -56,16 +56,6 @@ fn prompt(message: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn report<T>(result: Result<T, String>) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(error) => {
-            eprintln!("오류: {error}");
-            None
-        }
-    }
-}
-
 pub(crate) fn offer_login(gh: &GhClient) -> Result<bool, String> {
     if prompt("브라우저에서 GitHub에 로그인할까요? [y/N]: ")?
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "y" | "yes"))
@@ -108,114 +98,59 @@ pub(crate) fn review_config<'a>(
         .ok_or_else(|| "활성 저장소가 없습니다. 저장소를 추가하거나 켜세요.".into())
 }
 
-pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
-    let streams = Streams::new()?;
-    let mut first = true;
-    let mut offer_picker = true;
-    loop {
-        let cfg = Config::load_optional(path).map_err(|e| e.to_string())?;
-        let gh = gh_for(cfg.as_ref());
-        let status = report(gh.auth_status().map_err(|e| e.to_string()));
+const COMMANDS: [(&str, &str); 9] = [
+    ("a2review", "대시보드 (대화형 터미널)"),
+    ("a2review auth login", "GitHub 로그인"),
+    ("a2review repo add owner/repo", "저장소 연결"),
+    (
+        "a2review review 42 --repo owner/repo --dry-run",
+        "PR 하나 미리보기",
+    ),
+    ("a2review review 42 --repo owner/repo", "PR 하나 리뷰"),
+    ("a2review daemon install", "자동 리뷰 켜기"),
+    ("a2review daemon uninstall", "자동 리뷰 끄기"),
+    ("a2review update", "업데이트"),
+    ("a2review --help", "전체 명령"),
+];
 
-        // Onboarding never overwrites an existing config or starts a review.
-        if first {
-            first = false;
-            if matches!(status, Some(AuthStatus::LoggedOut)) {
-                println!("GitHub: 미로그인");
-                if report(offer_login(&gh)) == Some(true) {
-                    continue; // Re-read the principal before selecting any repositories.
-                }
-            }
+/// Status and commands only: no prompt, no write and no review, so it is safe
+/// in scripts and with a closed stdin.
+pub(crate) fn print_summary(path: &Path) -> Result<ExitCode, String> {
+    let cfg = Config::load_optional(path).map_err(|e| e.to_string())?;
+    let failed = |e: String| format!("확인 실패: {e}");
+    let account = gh_for(cfg.as_ref())
+        .auth_status()
+        .map_or_else(|e| failed(e.to_string()), |s| describe_auth(&s));
+    let daemon = daemon_status().map_or_else(|e| failed(e.to_string()), |s| tui::short_daemon(&s));
+    let list = |items: Vec<String>| {
+        if items.is_empty() {
+            "없음".to_owned()
+        } else {
+            items.join(", ")
         }
-        if offer_picker && cfg.is_none() && matches!(status, Some(AuthStatus::LoggedIn(_))) {
-            offer_picker = false;
-            println!("첫 설정: 연결할 저장소를 선택하세요.");
-            report(repos::add_interactively(path, &gh));
-            continue;
-        }
-
-        let daemon = daemon_status().unwrap_or_else(|e| format!("확인 실패: {e}"));
-        println!("\n=== A2Review ===");
-        println!(
-            "GitHub: {}",
-            status
-                .as_ref()
-                .map(describe_auth)
-                .unwrap_or_else(|| "확인 실패".into())
-        );
-        let active: Vec<_> = cfg
-            .iter()
-            .flat_map(|c| &c.repos)
+    };
+    let off = |enabled: bool| if enabled { "" } else { " (꺼짐)" };
+    let repos = cfg.iter().flat_map(|c| &c.repos);
+    let repos = list(
+        repos
+            .map(|r| format!("{}{}", r.repo, off(r.enabled)))
+            .collect(),
+    );
+    let reviewers = cfg.iter().flat_map(|c| &c.reviewers);
+    let reviewers = list(
+        reviewers
             .filter(|r| r.enabled)
-            .map(|r| r.repo.as_str())
-            .collect();
-        println!(
-            "Repos: {}",
-            if active.is_empty() {
-                "없음".into()
-            } else {
-                active.join(", ")
-            }
-        );
-        let reviewers: Vec<_> = cfg
-            .iter()
-            .flat_map(|c| &c.reviewers)
-            .filter(|r| r.enabled)
-            .map(|r| format!("{}({})", r.id, r.family))
-            .collect();
-        println!("Reviewers: {}", reviewers.join(", "));
-        println!("Daemon: {}", daemon.lines().next().unwrap_or("unknown"));
-        println!("  1) Foreground Watch   활성 저장소의 PR 감시·리뷰");
-        println!("  2) Background Daemon  데몬 시작 또는 로그 보기");
-        println!("  3) One-shot Review    열린 PR 1회 점검·리뷰");
-        println!("  4) Dry-run Check      리뷰·게이트 실행 없이 매칭 미리보기");
-        println!("  5) Daemon Stop        백그라운드 데몬 중지·해제");
-        println!("  6) 저장소 관리");
-        println!("  7) GitHub 인증");
-        println!("  8) 업데이트 (Update)");
-        println!("  q) 종료");
-        let Some(choice) = prompt("선택: ")? else {
-            break;
-        };
-        let result: Result<(), String> = match choice.as_str() {
-            "q" | "Q" => break,
-            "" => continue,
-            "1" => review_config(cfg.as_ref(), status.as_ref()).and_then(|_| streams.watch(path)),
-            "2" => (|| {
-                if daemon_is_active().map_err(|e| e.to_string())? {
-                    log_line("이미 등록된 데몬의 로그를 표시합니다.");
-                } else {
-                    let c = review_config(cfg.as_ref(), status.as_ref())?;
-                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                    log_line(
-                        &install_daemon(&exe, path, c.poll_interval_secs.max(15))
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                streams.daemon_logs()
-            })(),
-            "3" | "4" => review_config(cfg.as_ref(), status.as_ref())
-                .and_then(|_| streams.watch_once(path, choice == "4")),
-            "5" => uninstall_daemon()
-                .map(|m| log_line(&m))
-                .map_err(|e| e.to_string()),
-            "6" if cfg.is_none() => repos::add_interactively(path, &gh),
-            "6" => repos::manage(path),
-            "7" => auth_menu(&gh, status.as_ref()).map(|logged_in| {
-                if logged_in {
-                    offer_picker = true;
-                }
-            }),
-            "8" => {
-                let binary = crate::update_runtime::RunningBinary::capture();
-                match crate::update_runtime::run_update(path) {
-                    Ok(()) if binary.replaced() => return binary.relaunch(),
-                    result => result,
-                }
-            }
-            _ => Err(format!("알 수 없는 선택: {choice}")),
-        };
-        report(result);
+            .map(|r| format!("{} ({})", r.id, r.model))
+            .collect(),
+    );
+    println!("A2Review {}\n", env!("CARGO_PKG_VERSION"));
+    println!("GitHub: {account}");
+    println!("저장소: {repos}");
+    println!("리뷰어: {reviewers}");
+    println!("자동 리뷰: {daemon}\n");
+    println!("명령");
+    for (command, what) in COMMANDS {
+        println!("  {command:<48}{what}");
     }
     Ok(ExitCode::SUCCESS)
 }

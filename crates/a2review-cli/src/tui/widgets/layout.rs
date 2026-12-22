@@ -1,3 +1,4 @@
+use a2review_core::doctor::CheckSeverity;
 use a2review_core::events::{EventEntry, EventKind};
 use chrono::Local;
 use ratatui::{
@@ -11,7 +12,9 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::tui::{
     prs::{Card, Group, Primary},
-    state::{Confirm, HitAreas, LogMode, MENU, State, View, clean},
+    state::{
+        Confirm, HitAreas, LogMode, MENU, MENU_AUTH, MENU_UPDATE, Reviewer, State, View, clean,
+    },
 };
 
 /// List and detail side by side from this width; below it only the focused one.
@@ -61,7 +64,7 @@ const HELP: [(&str, &str); 16] = [
 const MENU_HELP: [&str; MENU.len()] = [
     "저장소를 추가, 삭제하거나 리뷰 방식을 바꿉니다.",
     "GitHub 계정에 로그인하거나 로그아웃합니다.",
-    "새 버전을 확인하고 설치합니다.",
+    "새 버전을 확인하고 설치합니다. 진행 중인 리뷰가 끝날 때까지 기다립니다.",
 ];
 
 struct Styles {
@@ -219,13 +222,9 @@ fn render_header(frame: &mut Frame<'_>, state: &State, styles: &Styles, area: Re
 
 /// Only what tells the user whether reviews can run: daemon, account, last poll.
 fn status_line(state: &State, width: usize) -> String {
-    let account = clean(&state.account);
-    let account = account
-        .split_once(" (")
-        .map_or(account.as_str(), |(head, _)| head);
     let mut parts = vec![
         format!("자동 리뷰 {}", short_daemon(&state.daemon)),
-        format!("GitHub {account}"),
+        format!("GitHub {}", account(state)),
     ];
     if !state.heartbeat.is_empty() {
         parts.push(clean(&state.heartbeat));
@@ -249,7 +248,7 @@ pub(in crate::tui) fn daemon_on(raw: &str) -> Option<bool> {
     }
 }
 
-pub(in crate::tui) fn short_daemon(raw: &str) -> String {
+pub(crate) fn short_daemon(raw: &str) -> String {
     let raw = clean(raw);
     let low = raw.to_lowercase();
     if low.starts_with("not loaded") || low.contains("/ inactive") || low.contains("/ failed") {
@@ -320,6 +319,76 @@ fn repo_name(state: &State, card: &Card) -> String {
     clean(if shared { &card.row.repo } else { &own })
 }
 
+/// The account without the hint that follows it.
+fn account(state: &State) -> String {
+    let account = clean(&state.account);
+    match account.split_once(" (") {
+        Some((head, _)) => head.to_owned(),
+        None => account,
+    }
+}
+
+fn reviewer_status(state: &State, reviewer: &Reviewer) -> (&'static str, &'static str) {
+    if !reviewer.enabled {
+        return ("○", "꺼짐");
+    }
+    match state.reviewer_checks.get(&reviewer.id) {
+        Some((CheckSeverity::Ok, _)) => ("●", "준비됨"),
+        Some((CheckSeverity::Warn, _)) => ("!", "건너뜀"),
+        Some((CheckSeverity::Fail, _)) => ("!", "실행 불가"),
+        None if state.checking_reviewers => ("·", "확인 중"),
+        None => ("·", "미확인"),
+    }
+}
+
+/// What the selected settings row does or means.
+fn menu_help(state: &State) -> Vec<String> {
+    if let Some(text) = MENU_HELP.get(state.menu_index) {
+        return vec![(*text).into()];
+    }
+    let i = state.menu_index - MENU.len();
+    if let Some((repo, enabled)) = state.repos.get(i) {
+        return vec![
+            repo.clone(),
+            String::new(),
+            if *enabled {
+                "Enter로 끕니다. 리뷰하지 않고 PR 목록에서도 빠집니다."
+            } else {
+                "Enter로 켭니다. 자동 리뷰가 켜져 있으면 다음 점검부터 새 커밋을 리뷰합니다."
+            }
+            .into(),
+        ];
+    }
+    let Some(r) = state.reviewers.get(i - state.repos.len()) else {
+        return Vec::new();
+    };
+    let check = state.reviewer_checks.get(&r.id).filter(|_| r.enabled);
+    let mut text = vec![
+        format!("{} · {} 계열", r.id, r.family),
+        format!("모델  {}", r.model),
+        String::new(),
+        match check.map(|(status, _)| status) {
+            _ if !r.enabled => "꺼져 있어 리뷰에 쓰지 않습니다.",
+            Some(CheckSeverity::Ok) => {
+                "CLI를 실행할 수 있습니다. 모델 로그인은 a2review doctor --smoke로 확인하세요."
+            }
+            Some(CheckSeverity::Warn) => {
+                "읽기 전용 격리를 확인하지 못해 리뷰에서 건너뜁니다. a2review doctor --smoke로 확인하세요."
+            }
+            Some(CheckSeverity::Fail) => "CLI를 실행하지 못했습니다. 설치 상태와 경로를 확인하세요.",
+            None if state.checking_reviewers => "CLI를 실행할 수 있는지 확인하는 중입니다.",
+            None => "CLI를 실행할 수 있는지 확인하지 못했습니다. r을 눌러 다시 확인하세요.",
+        }
+        .into(),
+    ];
+    if let Some((_, detail)) = check {
+        text.push(format!("내용  {detail}"));
+    }
+    text.push(String::new());
+    text.push("리뷰어는 설정 파일(config.toml)에서 바꿉니다.".into());
+    text
+}
+
 fn menu_rows(state: &State, styles: &Styles, width: usize) -> Vec<Row> {
     let title = |text: &str| Row::Title(text.into(), styles.muted());
     let mut rows = vec![title("관리")];
@@ -331,14 +400,21 @@ fn menu_rows(state: &State, styles: &Styles, width: usize) -> Vec<Row> {
         };
         format!("{mark} {word} {}", clean(repo))
     });
-    for (i, text) in MENU
-        .iter()
-        .map(|m| (*m).to_owned())
-        .chain(repos)
-        .enumerate()
-    {
-        if i == MENU.len() {
+    let actions = MENU.iter().enumerate().map(|(i, name)| match i {
+        MENU_AUTH => format!("{name}  {}", account(state)),
+        MENU_UPDATE => format!("{name}  현재 v{}", env!("CARGO_PKG_VERSION")),
+        _ => (*name).to_owned(),
+    });
+    let reviewers = state.reviewers.iter().map(|r| {
+        let (mark, word) = reviewer_status(state, r);
+        clean(&format!("{mark} {word} {} ({})", r.id, r.model))
+    });
+    for (i, text) in actions.chain(repos).chain(reviewers).enumerate() {
+        if i == MENU.len() && !state.repos.is_empty() {
             rows.push(title("저장소"));
+        }
+        if i == MENU.len() + state.repos.len() {
+            rows.push(title("리뷰어"));
         }
         let selected = i == state.menu_index;
         let prefix = if selected { "› " } else { "  " };
@@ -359,11 +435,11 @@ fn menu_rows(state: &State, styles: &Styles, width: usize) -> Vec<Row> {
 
 fn empty_board(state: &State) -> &'static str {
     if state.account.starts_with("미로그인") {
-        "GitHub 로그인이 필요합니다. , 를 누르고 GitHub 인증을 선택하세요."
+        "GitHub 로그인이 필요합니다. , 를 누르고 GitHub 계정을 선택하세요."
     } else if state.account.starts_with("미설치") {
         "GitHub CLI(gh)가 필요합니다. https://cli.github.com 에서 설치하세요."
     } else if state.repos.is_empty() {
-        "연결된 저장소가 없습니다. , 를 누르고 저장소 관리를 선택하세요."
+        "연결된 저장소가 없습니다. , 를 누르고 저장소 추가·관리를 선택하세요."
     } else if !state.repos.iter().any(|(_, enabled)| *enabled) {
         "켜진 저장소가 없습니다. , 를 누르고 저장소를 켜세요."
     } else if !state.updated.is_empty() {
@@ -458,12 +534,19 @@ fn render_list(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: 
 }
 
 fn render_menu_help(frame: &mut Frame<'_>, state: &State, styles: &Styles, area: Rect) {
-    let text = MENU_HELP
-        .get(state.menu_index)
-        .copied()
-        .unwrap_or("Enter로 이 저장소의 리뷰를 켜거나 끕니다. 끄면 PR 목록에서도 빠집니다.");
     let width = usize::from(area.width.saturating_sub(2));
-    let lines: Vec<Line> = wrap(text, width).into_iter().map(Line::raw).collect();
+    let lines: Vec<Line> = menu_help(state)
+        .iter()
+        // `wrap` drops empty text.
+        .flat_map(|t| {
+            if t.is_empty() {
+                vec![String::new()]
+            } else {
+                wrap(&clean(t), width)
+            }
+        })
+        .map(Line::raw)
+        .collect();
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
@@ -1089,6 +1172,42 @@ mod tests {
         let screen = draw(&mut state, 100, 30).join("\n");
         assert!(screen.contains("› ● 켜짐 demo/one"), "{screen}");
         assert_eq!(press(&mut state, KeyCode::Enter), Action::Activate);
+
+        // Each reviewer shows its state and, when selected, the reason.
+        state.reviewers = [
+            ("ready", true),
+            ("broken", true),
+            ("new", true),
+            ("off", false),
+        ]
+        .map(|(id, enabled)| Reviewer {
+            id: id.into(),
+            model: "m".into(),
+            family: "gpt".into(),
+            enabled,
+        })
+        .into();
+        state.reviewer_checks = [
+            ("ready".into(), (CheckSeverity::Ok, String::new())),
+            (
+                "broken".into(),
+                (CheckSeverity::Fail, "no such file".into()),
+            ),
+        ]
+        .into();
+        press(&mut state, KeyCode::Down);
+        press(&mut state, KeyCode::Down);
+        let screen = draw(&mut state, 80, 24).join("\n");
+        for text in [
+            "GitHub 계정  @fixture",
+            "● 준비됨 ready (m)",
+            "› ! 실행 불가 broken (m)",
+            "· 미확인 new (m)",
+            "○ 꺼짐 off (m)",
+            "no such file",
+        ] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
         press(&mut state, KeyCode::Char('?'));
         assert!(
             draw(&mut state, 100, 30)

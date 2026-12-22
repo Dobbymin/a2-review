@@ -54,7 +54,7 @@ The first screen groups the open PRs of your enabled repositories by state. The 
 | `o` | Open the selected PR on GitHub |
 | `r` | Refresh the PR list |
 | `l` | Full log; `e` switches between all events, errors only and job output |
-| `,` | **설정** (settings): accounts, updates and repository switches |
+| `,` | **설정** (settings): add or switch repositories, GitHub account, updates, reviewer status |
 | `x` / `Ctrl+C` | Stop the review started from the dashboard |
 | `?` | Show all keys (any key closes it) |
 | `m` | Release mouse capture for terminal text selection |
@@ -67,7 +67,8 @@ The first screen groups the open PRs of your enabled repositories by state. The 
 - The PR list is read from GitHub when the dashboard opens, when a job started here ends, and every 60 seconds, up to 30 PRs per repository. A repository that cannot be read keeps its previous rows, with a notice below the list.
 - From 80 columns the list and the detail sit side by side; below that one is shown at a time.
 - Output of a running job appears in the lower part of the screen; `l` shows its latest 1,000 lines.
-- Use `a2review --plain` for the line-oriented menu (also used automatically for redirected streams, CI, and `TERM=dumb`).
+- **리뷰어** (reviewers) in the settings shows whether each enabled CLI can be started. Run `a2review doctor --smoke` to check model sign-in too. Change reviewers in `config.toml`.
+- `a2review --plain` prints a status summary and commands, then exits. Redirected streams, CI, and `TERM=dumb` do the same. The numbered menu of earlier versions is gone; the printed commands cover the same tasks.
 - `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.
 - `a2review --json` is shorthand for `a2review status --json`.
 - **Interrupt behavior (macOS/Linux):** stopping a review, by `x`, `Ctrl+C` or quitting, also stops its model process. The PR is then shown as interrupted and can be reviewed again. **Closing the dashboard does not stop automatic review.** Press `a` or run `a2review daemon uninstall` to turn it off.

@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Use the original line-oriented menu instead of the fullscreen dashboard.
+    /// Print a status summary and commands instead of opening the dashboard.
     #[arg(long, global = true)]
     plain: bool,
 
@@ -359,7 +359,7 @@ fn run() -> std::result::Result<ExitCode, String> {
     let command = match (cli.command, cli.json) {
         (None, true) => Commands::Status { json: true },
         (None, false) if !cli.plain && tui::interactive() => return tui::run(&cfg_path),
-        (None, false) => return menu::run_interactive(&cfg_path),
+        (None, false) => return menu::print_summary(&cfg_path),
         (
             Some(Commands::Review {
                 pr,

@@ -213,7 +213,7 @@ impl Fixture {
         self.stub(
             "model",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' $$ > '{home}/model-pid'\n\
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo model-1.2; exit; fi\nprintf '%s\\n' $$ > '{home}/model-pid'\n\
                  while [ -e '{home}/hold' ]; do /bin/sleep 0.05; done\n\
                  printf '%s\\n' '{{\"verdict\":\"PASS\",\"findings\":[],\"checked_risks\":[\"fixture\"]}}'\n"
             ),
@@ -513,6 +513,11 @@ fn a_waiting_pr_is_previewed_and_reviewed_only_after_the_question() {
     f.waiting_pr();
     let mut terminal = Terminal::start(f.command(), 80, 24);
     terminal.wait_for("menu#7");
+    // The settings show whether the reviewer can run.
+    terminal.send(b",");
+    terminal.wait_for("준비됨");
+    terminal.send(b",");
+    terminal.wait_for("menu#7");
     // Cancel: nothing runs.
     terminal.send(b"\r");
     terminal.wait_for("fixture-model");
@@ -756,9 +761,8 @@ fn plain_ci_and_json_keep_non_dashboard_output() {
             command.env("CI", "true");
         }
         let mut terminal = Terminal::start(command, 100, 30);
-        terminal.wait_for("선택: ");
-        terminal.send(b"q\n");
         assert!(terminal.wait_exit().success());
+        assert!(String::from_utf8_lossy(&terminal.buffer).contains("a2review daemon install"));
         assert!(
             !terminal
                 .buffer
@@ -780,28 +784,12 @@ fn plain_ci_and_json_keep_non_dashboard_output() {
 }
 
 #[test]
-fn plain_update_is_visible_and_uses_the_update_runner() {
-    let f = Fixture::new();
-    f.menu_config();
-    let mut command = f.command();
-    command.arg("--plain");
-    let mut terminal = Terminal::start(command, 100, 30);
-    terminal.wait_for("8) 업데이트 (Update)");
-    terminal.wait_for("선택: ");
-    fs::write(f.config(), "[invalid\n").unwrap();
-    terminal.send(b"8\n");
-    terminal.wait_for("failed to parse");
-    // An invalid config also prevents the following menu refresh.
-    assert!(!terminal.wait_exit().success());
-}
-
-#[test]
 fn repo_toggle_and_manage_suspend_and_resume() {
     let f = Fixture::new();
     f.menu_config();
     let mut terminal = Terminal::start(f.command(), 110, 30);
     terminal.wait_for("열린");
-    terminal.send(b",\x1b[F\r");
+    terminal.send(b",jjj\r");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !fs::read_to_string(f.config())
         .unwrap()
@@ -815,11 +803,21 @@ fn repo_toggle_and_manage_suspend_and_resume() {
     // SGR left click on "저장소 관리": below the header, border and title.
     terminal.send(b"\x1b[<0;6;4M\r");
     terminal.wait_for("\x1b[?1049l");
-    terminal.wait_for("Manage connected repositories");
+    terminal.wait_for("연결된 저장소 관리");
     terminal.send(b"\x1b");
     terminal.wait_for("\x1b[?1049h");
     // Back on the screen the dialog was opened from.
     terminal.wait_for("저장소");
+
+    // Ctrl+C in a dialog cancels it: no change and no error.
+    let config = fs::read_to_string(f.config()).unwrap();
+    terminal.send(b"\r");
+    terminal.wait_for("연결된 저장소 관리");
+    terminal.send(b"\x03");
+    terminal.wait_for("\x1b[?1049h");
+    let screen = terminal.wait_for("종료");
+    assert!(!screen.contains("완료되지 않았습니다"), "{screen}");
+    assert_eq!(fs::read_to_string(f.config()).unwrap(), config);
     terminal.send(b"q");
     assert!(terminal.wait_exit().success());
 }

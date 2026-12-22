@@ -328,8 +328,6 @@ pub(crate) fn run_update(config: &Path) -> Result<(), String> {
     )?;
     // The updater owns the transaction on this thread. Do not deliver a
     // terminal signal until the binary and lock cleanup have both completed.
-    // The plain menu's Ctrl+C helper increments a counter, not a termination
-    // flag; HUP and TERM are blocked in that helper from thread creation.
     let installing = FinishInstall::defer_shutdown().map_err(|e| e.to_string())?;
     let result = install_prepared(next, &exe, config, installing.0);
     drop(guard);

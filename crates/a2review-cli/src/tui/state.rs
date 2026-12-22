@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use a2review_core::events::EventEntry;
+use a2review_core::{doctor::CheckSeverity, events::EventEntry};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -11,7 +11,7 @@ use super::prs::{Card, Group};
 pub(super) const MENU_REPOS: usize = 0;
 pub(super) const MENU_AUTH: usize = 1;
 pub(super) const MENU_UPDATE: usize = 2;
-pub(super) const MENU: [&str; 3] = ["저장소 관리", "GitHub 인증", "업데이트 (Update)"];
+pub(super) const MENU: [&str; 3] = ["저장소 추가·관리", "GitHub 계정", "업데이트"];
 const MAX_LINES: usize = 1000;
 const MAX_CHARS: usize = 4096;
 
@@ -23,8 +23,16 @@ pub(super) enum View {
     /// The selected PR has the focus and scrolls.
     Detail,
     Logs,
-    /// Accounts, updates and repository switches.
+    /// Settings: accounts, updates, repository switches and reviewer status.
     Menu,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Reviewer {
+    pub id: String,
+    pub model: String,
+    pub family: String,
+    pub enabled: bool,
 }
 
 /// A question that must be answered before something starts or stops.
@@ -93,6 +101,10 @@ pub(super) struct State {
     /// The user chose a PR; until then the most urgent one stays selected.
     chosen: bool,
     pub repos: Vec<(String, bool)>,
+    pub reviewers: Vec<Reviewer>,
+    /// Severity and detail per reviewer id, read when the settings open.
+    pub reviewer_checks: HashMap<String, (CheckSeverity, String)>,
+    pub checking_reviewers: bool,
     /// List title and warning, derived from the last refresh.
     pub refreshing: bool,
     pub updated: String,
@@ -135,6 +147,9 @@ impl Default for State {
             card_index: 0,
             chosen: false,
             repos: Vec::new(),
+            reviewers: Vec::new(),
+            reviewer_checks: HashMap::new(),
+            checking_reviewers: false,
             refreshing: false,
             updated: String::new(),
             warning: String::new(),
@@ -273,7 +288,10 @@ impl State {
 
     pub(super) fn list_selection(&mut self) -> (&mut usize, usize) {
         if self.view == View::Menu {
-            (&mut self.menu_index, MENU.len() + self.repos.len())
+            (
+                &mut self.menu_index,
+                MENU.len() + self.repos.len() + self.reviewers.len(),
+            )
         } else {
             (&mut self.card_index, self.cards.len())
         }

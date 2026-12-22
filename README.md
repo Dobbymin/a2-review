@@ -28,7 +28,7 @@ bash install.sh
 
 If you already installed with Cargo, use the same steps once to replace the binary in the Cargo bin directory. Close A2Review first. If the daemon is active, do the migration during a maintenance window. Do not force an active review to stop. Start the installer only when the daemon has been stopped, and do not reopen A2Review or restart the daemon until installation finishes. If your existing binary is not in the default Cargo bin directory, set `CARGO_INSTALL_ROOT` to the directory containing its `bin` directory. The installer does not change daemon definitions, settings, or history. It refuses migration if it cannot confirm that A2Review is idle. After migration, start the daemon again only if you intend to keep using it.
 
-From a release installation, choose **업데이트 (Update)** on the dashboard's `,` screen, use option **8** in the plain menu, or run `a2review update`. It checks the official GitHub release digests and waits for active reviews before replacing the executable. It restores the old binary if the new binary fails its startup or configuration compatibility probe. Running watch and dashboard sessions reload at a safe boundary. Daemons keep their schedules and use the new binary at the next scheduled run.
+From a release installation, choose **업데이트** (update) on the dashboard's `,` screen or run `a2review update`. It checks the official GitHub release digests and waits for active reviews before replacing the executable. It restores the old binary if the new binary fails its startup or configuration compatibility probe. Running watch and dashboard sessions reload at a safe boundary. Daemons keep their schedules and use the new binary at the next scheduled run.
 
 On first launch, sign in to GitHub if prompted and select a repository. Before running the last command, replace `owner/repo` and `42` with your repo and PR number, [label the implementation model](docs/review-policy.md), and check that the selected reviewer is installed and signed in. Dry-run reads GitHub metadata but calls no model and posts nothing. A live review can send your diff to the configured provider, use its quota, and post a comment.
 
@@ -51,7 +51,8 @@ On first launch, sign in to GitHub if prompted and select a repository. Before r
 
 | Task | Command |
 | --- | --- |
-| Open the dashboard or line menu | `a2review` or `a2review --plain` |
+| Open the dashboard | `a2review` |
+| Print status and commands without the dashboard | `a2review --plain` |
 | Connect a repository | `a2review repo add owner/repo` |
 | Install the latest stable release | `a2review update` |
 | Track open PRs in the foreground | `a2review watch` |
