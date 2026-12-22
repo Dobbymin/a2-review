@@ -69,6 +69,8 @@ pub(super) struct State {
     pub show_help: bool,
     pub cards: Vec<Card>,
     pub card_index: usize,
+    /// The user chose a PR; until then the most urgent one stays selected.
+    chosen: bool,
     pub repos: Vec<(String, bool)>,
     /// List title and warning, derived from the last refresh.
     pub refreshing: bool,
@@ -109,6 +111,7 @@ impl Default for State {
             show_help: false,
             cards: Vec::new(),
             card_index: 0,
+            chosen: false,
             repos: Vec::new(),
             refreshing: false,
             updated: String::new(),
@@ -223,14 +226,22 @@ impl State {
 
     /// Replace the cards but stay on the same PR even if its position changed.
     pub(super) fn set_cards(&mut self, cards: Vec<Card>) {
-        let previous = self.selected().map(|c| (c.row.repo.clone(), c.row.number));
+        let previous = self
+            .selected()
+            .filter(|_| self.chosen)
+            .map(|c| (c.row.repo.clone(), c.row.number));
         self.cards = cards;
         let found =
             previous.and_then(|(repo, number)| self.cards.iter().position(|c| c.is(&repo, number)));
         if found.is_none() {
             self.detail_scroll = 0;
         }
-        self.card_index = found.unwrap_or(self.card_index.min(self.cards.len().saturating_sub(1)));
+        let last = self.cards.len().saturating_sub(1);
+        self.card_index = match found {
+            Some(i) => i,
+            None if self.chosen => self.card_index.min(last),
+            None => 0,
+        };
     }
 
     pub(super) fn list_selection(&mut self) -> (&mut usize, usize) {
@@ -248,6 +259,7 @@ impl State {
             *selected = item;
             self.detail_scroll = 0;
         }
+        self.chosen |= self.view != View::Menu;
     }
 
     /// Move within the focused pane: select in a list, scroll in a text pane.
@@ -346,6 +358,7 @@ impl State {
             KeyCode::Enter | KeyCode::Right
                 if self.view == View::Board && !self.cards.is_empty() =>
             {
+                self.chosen = true;
                 self.view = View::Detail;
             }
             KeyCode::Enter | KeyCode::Char(' ') if self.view == View::Menu => {
@@ -386,6 +399,7 @@ impl State {
                     && self.hits.detail.contains(pos)
                     && !self.cards.is_empty()
                 {
+                    self.chosen = true;
                     self.view = View::Detail;
                 }
             }

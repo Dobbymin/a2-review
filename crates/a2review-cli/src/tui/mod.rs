@@ -302,17 +302,21 @@ impl<'a> Dashboard<'a> {
         let Some(refresh) = &mut self.refresh else {
             return false;
         };
-        let errors = self.board.errors.clone();
-        let Some(result) = refresh.poll(&mut self.board) else {
-            return false;
+        // Repositories finish one by one, so compare on every poll.
+        let known = self.board.errors.clone();
+        let result = refresh.poll(&mut self.board);
+        let mut changed = false;
+        for (repo, error) in &self.board.errors {
+            if known.get(repo) != Some(error) {
+                self.state.push_line(&format!("{repo}: {error}"));
+                changed = true;
+            }
+        }
+        let Some(result) = result else {
+            return changed;
         };
         self.refresh = None;
         self.state.refreshing = false;
-        for (repo, error) in &self.board.errors {
-            if errors.get(repo) != Some(error) {
-                self.state.push_line(&format!("{repo}: {error}"));
-            }
-        }
         if let Err(e) = result {
             self.message(&e);
         }

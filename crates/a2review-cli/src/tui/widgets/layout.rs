@@ -863,7 +863,14 @@ mod tests {
 
     #[test]
     fn selection_follows_the_pr_when_a_refresh_reorders_the_list() {
-        let mut state = board();
+        // Repositories arrive one by one; the most urgent PR leads until a key.
+        let mut state = State::default();
+        state.set_cards(vec![card("demo/one", 5, Group::Waiting)]);
+        state.set_cards(vec![
+            card("demo/one", 7, Group::Attention),
+            card("demo/one", 5, Group::Waiting),
+        ]);
+        assert_eq!(state.selected().unwrap().row.number, 7);
         press(&mut state, KeyCode::Down);
         assert_eq!(state.selected().unwrap().row.number, 5);
         state.set_cards(vec![

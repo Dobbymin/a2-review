@@ -183,7 +183,7 @@ impl Refresh {
         Self::spawn(cmd)
     }
     #[cfg(unix)]
-    fn spawn(cmd: Command) -> Result<Self, String> {
+    pub(super) fn spawn(cmd: Command) -> Result<Self, String> {
         Ok(Self {
             capture: Capture::spawn(cmd, None)?,
             started: Instant::now(),
