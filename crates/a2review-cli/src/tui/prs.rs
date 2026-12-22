@@ -13,7 +13,7 @@ use a2review_core::{
     model::{ContextMode, GateStatus, PrInfo, ReviewRecord, ReviewStatus, Verdict},
     store::StateData,
 };
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -58,7 +58,7 @@ pub(super) struct PrRow {
     pub impl_known: bool,
     /// Verdict of a cross-model review comment already on this commit.
     pub reviewed: Option<Verdict>,
-    /// Reviewers the engine would try, in order.
+    /// Reviewers the engine would try, in order; at most three fit a line.
     pub reviewers: Vec<String>,
 }
 
@@ -180,7 +180,15 @@ impl Board {
         }
     }
 
+    /// `alive`: a review holds the lock now.
     pub(super) fn cards(&self, cfg: &Config, data: &StateData, alive: bool) -> Vec<Card> {
+        // Only one review runs at a time; older running records were interrupted.
+        let live = data
+            .records
+            .values()
+            .filter(|r| alive && r.status == ReviewStatus::Running)
+            .map(|r| r.updated_at)
+            .max();
         let mut cards: Vec<Card> = cfg
             .repos
             .iter()
@@ -188,7 +196,7 @@ impl Board {
             .filter_map(|r| Some((r, self.rows.get(&r.repo)?)))
             .flat_map(|(repo, rows)| {
                 rows.iter()
-                    .map(move |row| Card::new(cfg, repo, row, data, alive))
+                    .map(move |row| Card::new(cfg, repo, row, data, live))
             })
             .collect();
         cards.sort_by(|a, b| {
@@ -319,9 +327,15 @@ impl Card {
         self.row.number == number && self.row.repo.eq_ignore_ascii_case(repo)
     }
 
-    fn new(cfg: &Config, repo: &RepoConfig, row: &PrRow, data: &StateData, alive: bool) -> Self {
+    fn new(
+        cfg: &Config,
+        repo: &RepoConfig,
+        row: &PrRow,
+        data: &StateData,
+        live: Option<DateTime<Utc>>,
+    ) -> Self {
         let record = current_record(cfg, repo, row, data);
-        let (group, label, reason) = classify(cfg, repo, row, record, data, alive);
+        let (group, label, reason) = classify(cfg, repo, row, record, data, live);
         Self {
             row: row.clone(),
             group,
@@ -361,7 +375,7 @@ fn classify(
     row: &PrRow,
     record: Option<&ReviewRecord>,
     data: &StateData,
-    alive: bool,
+    live: Option<DateTime<Utc>>,
 ) -> (Group, &'static str, String) {
     use Group::*;
     let worktree = repo.context_mode == ContextMode::WorktreeReadonly;
@@ -405,7 +419,7 @@ fn classify(
         };
         return match r.status {
             ReviewStatus::Running => {
-                if alive {
+                if live == Some(r.updated_at) {
                     (Running, "리뷰 중", "리뷰어의 판정을 기다립니다.".into())
                 } else {
                     (
@@ -534,7 +548,6 @@ fn classify(
 #[cfg(all(test, unix))]
 pub(super) mod tests {
     use super::*;
-    use chrono::Utc;
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -589,6 +602,7 @@ pub(super) mod tests {
         record: Option<ReviewRecord>,
         alive: bool,
     ) -> (Group, &'static str) {
+        let live = record.as_ref().filter(|_| alive).map(|r| r.updated_at);
         let mut data = StateData::default();
         if let Some(r) = record {
             data.records
@@ -599,7 +613,7 @@ pub(super) mod tests {
             StateStore::skip_reason_key("demo/one", 7, HEAD),
             "draft".into(),
         );
-        let card = Card::new(cfg, &cfg.repos[0], row, &data, alive);
+        let card = Card::new(cfg, &cfg.repos[0], row, &data, live);
         (card.group, card.label)
     }
 
@@ -723,6 +737,34 @@ pub(super) mod tests {
         for line in lines {
             board.line(line);
         }
+    }
+
+    #[test]
+    fn only_the_latest_running_record_is_the_live_review() {
+        let cfg = config("");
+        let mut board = Board::default();
+        let mut data = StateData::default();
+        for (number, age) in [(7, 600), (8, 0)] {
+            let pr = PrRow {
+                head: format!("{number}").repeat(40),
+                ..row("demo/one", number)
+            };
+            let mut r = record(
+                ReviewStatus::Running,
+                Utc::now() - chrono::Duration::seconds(age),
+            );
+            r.pr_number = number;
+            r.head_sha = pr.head.clone();
+            let key = StateStore::record_key(&pr.repo, number, &pr.head, &cfg.policy_version);
+            data.records.insert(key, r);
+            board.rows.entry(pr.repo.clone()).or_default().push(pr);
+        }
+        let labels = |alive| -> Vec<_> {
+            let cards = board.cards(&cfg, &data, alive);
+            cards.iter().map(|c| (c.row.number, c.label)).collect()
+        };
+        assert_eq!(labels(true), [(7, INTERRUPTED), (8, "리뷰 중")]);
+        assert_eq!(labels(false), [(8, INTERRUPTED), (7, INTERRUPTED)]);
     }
 
     #[test]

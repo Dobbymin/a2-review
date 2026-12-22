@@ -677,12 +677,14 @@ fn automatic_review_is_switched_only_after_the_question() {
     terminal.send(b"a");
     terminal.wait_for("닫아도");
     terminal.send(b"\r");
+    terminal.send(b"q");
     terminal.until("daemon was not installed", || daemon.exists());
     terminal.wait_for("●");
     terminal.send(b"a");
     terminal.wait_for("커밋을");
     terminal.send(b"\r");
     terminal.until("daemon was not removed", || !daemon.exists());
+    terminal.wait_for("껐습니다");
     terminal.send(b"q");
     assert!(terminal.wait_exit().success());
 }

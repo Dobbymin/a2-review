@@ -173,6 +173,8 @@ struct Dashboard<'a> {
     rejected_update: Option<String>,
     /// The running review only previews: no model, no comment.
     preview: bool,
+    /// The PR of the running review, as `owner/repo#1`.
+    target: String,
     /// Last diagnostic of the running review, shown if it fails.
     capture_error: String,
     pending: Option<Pending>,
@@ -195,6 +197,7 @@ impl<'a> Dashboard<'a> {
             updater: None,
             rejected_update: None,
             preview: false,
+            target: String::new(),
             capture_error: String::new(),
             pending: None,
             onboard: false,
@@ -323,6 +326,7 @@ impl<'a> Dashboard<'a> {
                     self.path, &repo, number, retry, preview,
                 )?);
                 self.preview = preview;
+                self.target = format!("{repo}#{number}");
                 self.capture_error.clear();
                 self.state.view = View::Board;
                 self.state.show_output = true;
@@ -339,8 +343,8 @@ impl<'a> Dashboard<'a> {
                 self.blocked(binary)?;
                 self.set_daemon(question != Confirm::AutoOff)?;
             }
-            Some(Confirm::Stop) => self.stop_review(),
-            Some(Confirm::Quit) => return Ok(true),
+            Some(Confirm::Stop(_)) => self.stop_review(),
+            Some(Confirm::Quit(_)) => return Ok(true),
             None => {}
         }
         Ok(false)
@@ -592,7 +596,10 @@ impl<'a> Dashboard<'a> {
             Ok(false) => {}
             done => {
                 self.capture = None;
-                if matches!(self.state.confirm, Some(Confirm::Stop | Confirm::Quit)) {
+                if matches!(
+                    self.state.confirm,
+                    Some(Confirm::Stop(_) | Confirm::Quit(_))
+                ) {
                     self.state.confirm = None;
                 }
                 self.reload();
@@ -821,9 +828,17 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Action::Quit | Action::Stop if app.updater.is_some() => {
                 app.message("업데이트가 끝날 때까지 기다려 주세요.");
             }
-            Action::Quit if app.reviewing_here() => app.state.confirm = Some(Confirm::Quit),
+            // Leaving would kill the switch halfway.
+            Action::Quit if app.job_pending() => {
+                app.message("자동 리뷰 전환이 끝날 때까지 기다려 주세요.");
+            }
+            Action::Quit if app.reviewing_here() => {
+                app.state.confirm = Some(Confirm::Quit(app.target.clone()));
+            }
             Action::Quit => break,
-            Action::Stop if app.reviewing_here() => app.state.confirm = Some(Confirm::Stop),
+            Action::Stop if app.reviewing_here() => {
+                app.state.confirm = Some(Confirm::Stop(app.target.clone()));
+            }
             Action::Stop => app.stop_review(),
             Action::Primary => {
                 if let Err(e) = app.primary(&binary) {
@@ -870,11 +885,12 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Action::None => {}
         }
     }
-    // On a terminal shutdown, give the updater a brief opportunity to finish
+    // On a terminal shutdown (`q` waits for updates), give the updater a brief opportunity to finish
     // and keep draining the watch pipe while it releases its review lock.
     // A longer update may complete independently of this dashboard.
-    screen.leave().map_err(err)?;
-    if shutdown_requested() && app.updater.is_some() {
+    // A closed terminal cannot be restored, so report that only afterwards.
+    let left = screen.leave().map_err(err);
+    if app.updater.is_some() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.updater.is_some() && Instant::now() < deadline {
             app.poll_update();
@@ -883,5 +899,5 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         }
     }
     drop(app);
-    Ok(ExitCode::SUCCESS)
+    left.map(|()| ExitCode::SUCCESS)
 }

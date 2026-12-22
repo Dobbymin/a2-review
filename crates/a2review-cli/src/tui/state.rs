@@ -43,8 +43,9 @@ pub(super) enum Confirm {
         interval: String,
     },
     AutoOff,
-    Stop,
-    Quit,
+    /// The PR reviewed here, as `owner/repo#1`.
+    Stop(String),
+    Quit(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

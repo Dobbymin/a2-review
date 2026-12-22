@@ -720,17 +720,14 @@ fn confirm_text(state: &State, confirm: &Confirm) -> (&'static str, Vec<String>,
             },
             YES,
         ),
-        Confirm::Stop | Confirm::Quit => (
-            if *confirm == Confirm::Stop {
+        Confirm::Stop(pr) | Confirm::Quit(pr) => (
+            if matches!(confirm, Confirm::Stop(_)) {
                 " 리뷰 중단 "
             } else {
                 " 종료 "
             },
             vec![
-                format!(
-                    "진행 중인 리뷰{}가 중단되고 결과는 남지 않습니다.",
-                    reviewing.map(|pr| format!("({pr})")).unwrap_or_default()
-                ),
+                format!("진행 중인 리뷰({pr})가 중단되고 결과는 남지 않습니다."),
                 "이미 쓴 사용 한도는 돌아오지 않습니다. 나중에 다시 리뷰할 수 있습니다.".into(),
             ],
             YES,
@@ -1019,7 +1016,7 @@ mod tests {
         assert_eq!(press(&mut state, KeyCode::Esc), Action::None);
         assert!(state.confirm.is_none());
         // A preview only makes sense for a review.
-        state.confirm = Some(Confirm::Stop);
+        state.confirm = Some(Confirm::Stop("demo/one#7".into()));
         assert_eq!(press(&mut state, KeyCode::Char('p')), Action::None);
         assert!(state.confirm.is_some());
     }
