@@ -3,3 +3,7 @@
 *.swp
 .env
 .env.*
+
+# Locally generated code graph
+graphify-out/
+.graphify/
