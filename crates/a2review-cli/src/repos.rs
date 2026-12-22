@@ -308,7 +308,12 @@ pub(crate) fn add_interactively(path: &Path, gh: &GhClient) -> Result<(), String
                     local_path: None,
                 })
                 .collect();
-            save_repos(path, &new_repos)?;
+            let count = add_repos(path, &new_repos).map_err(|e| e.to_string())?;
+            if count == 0 {
+                println!("이미 연결된 저장소입니다.");
+            } else {
+                println!("저장소 {count}개를 연결했습니다.");
+            }
             return Ok(());
         }
     }
@@ -362,12 +367,12 @@ fn edit_context(path: &Path, repo: &RepoConfig) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     if changed {
         println!(
-            "{}: context set to {}.",
+            "{}의 리뷰 방식을 {}로 바꿨습니다.",
             repo.repo,
             context_label(context_mode)
         );
     } else {
-        println!("{}: context unchanged.", repo.repo);
+        println!("{}의 리뷰 방식은 그대로입니다.", repo.repo);
     }
     Ok(())
 }
@@ -418,17 +423,22 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
                 .with_prompt(format!("{}를 A2Review에서 삭제할까요?", repo.repo))
                 .default(false);
             if prompt_result(confirm.interact_opt(), "confirm repository removal")? == Some(true) {
-                remove(path, &repo.repo)?;
+                remove_repo(path, &repo.repo).map_err(|e| e.to_string())?;
+                println!("{}를 삭제했습니다.", repo.repo);
             }
         }
-        2 if repo.enabled => change_enabled(path, &repo.repo, false)?,
+        2 if repo.enabled => {
+            set_repo_enabled(path, &repo.repo, false).map_err(|e| e.to_string())?;
+            println!("{}의 리뷰를 껐습니다.", repo.repo);
+        }
         2 => {
             println!("{ENABLE_NOTICE}");
             let confirm = Confirm::new()
                 .with_prompt(format!("{}의 리뷰를 켤까요?", repo.repo))
                 .default(false);
             if prompt_result(confirm.interact_opt(), "confirm review activation")? == Some(true) {
-                change_enabled(path, &repo.repo, true)?;
+                set_repo_enabled(path, &repo.repo, true).map_err(|e| e.to_string())?;
+                println!("{}의 리뷰를 켰습니다.", repo.repo);
             }
         }
         3 => edit_context(path, repo)?,

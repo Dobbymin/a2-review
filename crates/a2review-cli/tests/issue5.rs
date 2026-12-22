@@ -516,6 +516,17 @@ fn a_waiting_pr_is_previewed_and_reviewed_only_after_the_question() {
     // The settings show whether the reviewer can run.
     terminal.send(b",");
     terminal.wait_for("준비됨");
+    // Below three actions and one repository: switch it off and on again.
+    terminal.send(b"jjjj\r");
+    let reviewer_on = || {
+        a2review_core::config::Config::load(&f.config())
+            .unwrap()
+            .reviewers[0]
+            .enabled
+    };
+    terminal.until("reviewer stayed on", || !reviewer_on());
+    terminal.send(b"\r");
+    terminal.until("reviewer stayed off", reviewer_on);
     terminal.send(b",");
     terminal.wait_for("menu#7");
     // Cancel: nothing runs.
