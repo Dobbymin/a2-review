@@ -11,7 +11,7 @@ mod widgets;
 
 use crate::{
     menu, repos,
-    stream::{Capture, CaptureKind, ShutdownSignals, shutdown_requested},
+    stream::{Capture, ShutdownSignals, shutdown_requested},
 };
 use a2review_core::{
     config::{Config, set_repo_enabled},
@@ -19,17 +19,19 @@ use a2review_core::{
     engine::read_heartbeat,
     events::{EventFilter, read_events},
     github::{AuthStatus, GhClient},
-    store::StateStore,
+    model::ReviewStatus,
+    store::{ProcessLock, StateStore},
 };
-use chrono::{Local, Utc};
+use chrono::Local;
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use prs::Primary;
 use ratatui::{Terminal, backend::CrosstermBackend};
-use state::{Action, MENU, State, View};
+use state::{Action, Confirm, MENU, State, View};
 use std::{
     io::{self, IsTerminal, Stdout},
     panic,
@@ -169,8 +171,12 @@ struct Dashboard<'a> {
     capture: Option<Capture>,
     updater: Option<Capture>,
     rejected_update: Option<String>,
-    capture_kind: Option<CaptureKind>,
-    deferred_capture: Option<CaptureKind>,
+    /// The running review only previews: no model, no comment.
+    preview: bool,
+    /// The PR of the running review, as `owner/repo#1`.
+    target: String,
+    /// Last diagnostic of the running review, shown if it fails.
+    capture_error: String,
     pending: Option<Pending>,
     onboard: bool,
     board: prs::Board,
@@ -190,8 +196,9 @@ impl<'a> Dashboard<'a> {
             capture: None,
             updater: None,
             rejected_update: None,
-            capture_kind: None,
-            deferred_capture: None,
+            preview: false,
+            target: String::new(),
+            capture_error: String::new(),
             pending: None,
             onboard: false,
             board: prs::Board::default(),
@@ -205,23 +212,172 @@ impl<'a> Dashboard<'a> {
         self.state.status = state::clean(msg);
         self.state.push_line(msg);
     }
-    fn start_capture(
-        &mut self,
-        kind: CaptureKind,
-        binary: &crate::update_runtime::RunningBinary,
-    ) -> Result<(), String> {
-        if binary.replaced() {
-            self.deferred_capture = Some(kind);
-            return Ok(());
+    /// Why nothing new may start right now.
+    fn blocked(&self, binary: &crate::update_runtime::RunningBinary) -> Result<(), String> {
+        if self.updater.is_some() {
+            return Err("업데이트가 끝난 뒤 다시 시도하세요.".into());
         }
-        self.capture = Some(Capture::start(
-            self.path,
-            kind,
-            binary.generation().as_deref(),
-        )?);
-        self.capture_kind = Some(kind);
+        if binary.replaced() {
+            return Err("설치된 버전이 바뀌었습니다. 대시보드가 다시 열린 뒤 실행하세요.".into());
+        }
+        // Replacing a pending job would kill it halfway.
+        if self.job_pending() {
+            return Err("이전 작업이 끝난 뒤 다시 시도하세요.".into());
+        }
         Ok(())
     }
+
+    fn job_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
+    }
+
+    /// Enter on the selected PR. Reviews only open a question here.
+    fn primary(&mut self, binary: &crate::update_runtime::RunningBinary) -> Result<(), String> {
+        let Some(card) = self.state.selected() else {
+            return Ok(());
+        };
+        let retry = match card.primary() {
+            Primary::Open => return self.open_pr(),
+            Primary::Detail => {
+                self.state.view = View::Detail;
+                return Ok(());
+            }
+            Primary::Review => false,
+            Primary::Retry => true,
+        };
+        let row = card.row.clone();
+        self.review_blocked(binary)?;
+        if row.reviewers.is_empty() {
+            return Err("실행할 수 있는 리뷰어가 없습니다. a2review doctor로 확인하세요.".into());
+        }
+        self.state.confirm = Some(Confirm::Review {
+            repo: row.repo,
+            number: row.number,
+            title: row.title,
+            reviewers: row.reviewers,
+            retry,
+        });
+        Ok(())
+    }
+
+    fn review_blocked(&self, binary: &crate::update_runtime::RunningBinary) -> Result<(), String> {
+        self.blocked(binary)?;
+        if self.capture.is_some() {
+            return Err("다른 리뷰가 진행 중입니다. 끝난 뒤 다시 실행하세요.".into());
+        }
+        match self.state.reviewing() {
+            Some(card) => Err(format!(
+                "다른 리뷰가 진행 중입니다 ({}#{}). 끝난 뒤 다시 실행하세요.",
+                card.row.repo, card.row.number
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn ask_auto_review(
+        &mut self,
+        binary: &crate::update_runtime::RunningBinary,
+    ) -> Result<(), String> {
+        // The daemon is independent of a review running in this dashboard.
+        self.blocked(binary)?;
+        self.state.confirm = Some(match widgets::layout::daemon_on(&self.state.daemon) {
+            Some(true) => Confirm::AutoOff,
+            Some(false) => {
+                let repos = self.state.repos.iter().filter(|(_, on)| *on).count();
+                if repos == 0 {
+                    return Err("켜진 저장소가 없습니다. , 를 누르고 저장소를 켜세요.".into());
+                }
+                let secs = Config::load_optional(self.path)
+                    .map_err(err)?
+                    .map_or(60, |c| c.poll_interval_secs.max(15));
+                Confirm::AutoOn {
+                    repos,
+                    interval: format!("{secs}초"),
+                }
+            }
+            None => {
+                return Err(
+                    "자동 리뷰 상태를 확인하지 못했습니다. r을 눌러 다시 확인하세요.".into(),
+                );
+            }
+        });
+        Ok(())
+    }
+
+    /// The question was answered; true quits the dashboard.
+    fn accept(
+        &mut self,
+        preview: bool,
+        binary: &crate::update_runtime::RunningBinary,
+    ) -> Result<bool, String> {
+        match self.state.confirm.take() {
+            Some(Confirm::Review {
+                repo,
+                number,
+                retry,
+                ..
+            }) => {
+                // Another review may have started while the question was open.
+                self.reload();
+                self.review_blocked(binary)?;
+                self.capture = Some(Capture::start_review(
+                    self.path, &repo, number, retry, preview,
+                )?);
+                self.preview = preview;
+                self.target = format!("{repo}#{number}");
+                self.capture_error.clear();
+                self.state.view = View::Board;
+                self.state.show_output = true;
+                self.message(&format!(
+                    "{repo}#{number} {}",
+                    if preview {
+                        "미리보기를 시작합니다."
+                    } else {
+                        "리뷰를 시작합니다."
+                    }
+                ));
+            }
+            Some(question @ (Confirm::AutoOn { .. } | Confirm::AutoOff)) => {
+                self.blocked(binary)?;
+                self.set_daemon(question != Confirm::AutoOff)?;
+            }
+            Some(Confirm::Stop(_)) => self.stop_review(),
+            Some(Confirm::Quit(_)) => return Ok(true),
+            None => {}
+        }
+        Ok(false)
+    }
+
+    fn set_daemon(&mut self, on: bool) -> Result<(), String> {
+        let probe = if on {
+            Probe::EnsureDaemon
+        } else {
+            Probe::StopDaemon
+        };
+        self.pending = Some(Pending::start(self.path, probe, After::Daemon(on))?);
+        self.message(if on {
+            "자동 리뷰를 켜는 중입니다."
+        } else {
+            "자동 리뷰를 끄는 중입니다."
+        });
+        Ok(())
+    }
+
+    fn stop_review(&mut self) {
+        if self.capture.take().is_some() {
+            self.message("리뷰를 중단했습니다.");
+            self.reload();
+            self.refresh_now();
+        }
+    }
+
+    /// A review that calls a model; stopping it loses the result.
+    fn reviewing_here(&self) -> bool {
+        self.capture.is_some() && !self.preview
+    }
+
     fn repos(&mut self, cfg: Option<&Config>) {
         self.state.repos = cfg
             .into_iter()
@@ -252,10 +408,10 @@ impl<'a> Dashboard<'a> {
         ) {
             self.state.events = events;
         }
-        match StateStore::load(&cfg.state_dir) {
-            Ok(store) => {
+        match load_reviews(&cfg.state_dir) {
+            Ok((store, alive)) => {
                 self.store_error.clear();
-                let cards = self.board.cards(&cfg, &store.data, Utc::now());
+                let cards = self.board.cards(&cfg, &store.data, alive);
                 self.state.set_cards(cards);
             }
             Err(e) => {
@@ -365,12 +521,7 @@ impl<'a> Dashboard<'a> {
 
     /// A menu job is starting or running; the account summary does not count.
     fn busy(&self) -> bool {
-        self.capture.is_some()
-            || self.updater.is_some()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
+        self.capture.is_some() || self.updater.is_some() || self.job_pending()
     }
 
     fn show_output(&mut self) {
@@ -390,7 +541,7 @@ impl<'a> Dashboard<'a> {
         Ok(())
     }
 
-    fn poll_probe(&mut self, binary: &crate::update_runtime::RunningBinary) -> bool {
+    fn poll_probe(&mut self) -> bool {
         let Some(done) = self.pending.as_mut().and_then(Pending::poll) else {
             return false;
         };
@@ -408,20 +559,15 @@ impl<'a> Dashboard<'a> {
                     self.state.daemon = daemon;
                     self.onboard = first && offer;
                 }
-                After::Start(kind) => {
-                    let daemon = matches!(kind, CaptureKind::Logs);
-                    if let Some(message) = value.as_str() {
-                        self.message(message);
+                After::Daemon(on) => {
+                    if let Some(detail) = value.as_str() {
+                        self.state.push_line(detail);
                     }
-                    self.start_capture(kind, binary)?;
-                    if daemon && self.deferred_capture.is_none() {
-                        self.refresh(false)?;
-                    }
-                }
-                After::StopDaemon => {
-                    if let Some(message) = value.as_str() {
-                        self.message(message);
-                    }
+                    self.message(if on {
+                        "자동 리뷰를 켰습니다. 대시보드를 닫아도 계속 실행됩니다."
+                    } else {
+                        "자동 리뷰를 껐습니다."
+                    });
                     self.refresh(false)?;
                 }
             }
@@ -440,6 +586,9 @@ impl<'a> Dashboard<'a> {
         let mut stderr = Vec::new();
         let result = capture.poll(&mut stdout, &mut stderr);
         let changed = !stdout.is_empty() || !stderr.is_empty() || !matches!(result, Ok(false));
+        if let Some(error) = stderr.last() {
+            self.capture_error = error.trim_start_matches("error: ").to_owned();
+        }
         for line in stdout.into_iter().chain(stderr) {
             self.state.push_line(&line);
         }
@@ -447,15 +596,24 @@ impl<'a> Dashboard<'a> {
             Ok(false) => {}
             done => {
                 self.capture = None;
-                self.capture_kind = None;
+                if matches!(
+                    self.state.confirm,
+                    Some(Confirm::Stop(_) | Confirm::Quit(_))
+                ) {
+                    self.state.confirm = None;
+                }
+                self.reload();
                 self.refresh_now();
                 let status = match done {
-                    Ok(_) => "스트림이 종료되었습니다.".into(),
-                    Err(error) => error,
+                    Ok(_) if self.preview => {
+                        "미리보기가 끝났습니다. 모델을 부르거나 댓글을 남기지 않았습니다.".into()
+                    }
+                    Ok(_) => "리뷰 실행이 끝났습니다. 결과는 PR 상세에서 확인하세요.".into(),
+                    Err(error) if self.capture_error.is_empty() => error,
+                    Err(_) => std::mem::take(&mut self.capture_error),
                 };
                 if self.updater.is_some() || self.rejected_update.is_some() {
-                    // Do not obscure the update outcome when the old watch
-                    // notices replacement and closes its own stream.
+                    // Do not obscure the update outcome.
                     self.state.push_line(&status);
                 } else {
                     self.message(&status);
@@ -513,47 +671,70 @@ impl<'a> Dashboard<'a> {
             return Err("업데이트가 끝난 뒤 다시 시도하세요.".into());
         }
         let i = self.state.menu_index;
-        if (self.capture.is_some() && i != state::MENU_UPDATE)
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
-        {
-            return Err("실행 중입니다. 다른 작업을 시작하려면 x로 먼저 중단하세요.".into());
+        if (self.capture.is_some() && i != state::MENU_UPDATE) || self.job_pending() {
+            return Err("실행 중입니다. 끝난 뒤 다시 시도하세요.".into());
         }
         // Explicit actions supersede the read-only background summary.
         self.pending = None;
         self.onboard = false;
-        if i == state::MENU_UPDATE {
-            self.updater = Some(Capture::start_update(self.path)?);
-            self.show_output();
-            self.message("업데이트를 확인합니다.");
-            return Ok(());
-        }
-        if i == 5 || i == 6 {
-            let res = screen.suspend_tui(
-                self.path,
-                if i == 5 { Dialog::Repos } else { Dialog::Auth },
-                self.state.mouse,
-            );
-            if !shutdown_requested() {
-                self.refresh(false)?;
+        let dialog = match i {
+            state::MENU_REPOS => Dialog::Repos,
+            state::MENU_AUTH => Dialog::Auth,
+            _ => {
+                self.updater = Some(Capture::start_update(self.path)?);
+                self.show_output();
+                self.message("업데이트를 확인합니다.");
+                return Ok(());
             }
-            return res;
-        }
-        let (probe, after) = match i {
-            0 => (Probe::Review, After::Start(CaptureKind::Watch)),
-            1 => (Probe::EnsureDaemon, After::Start(CaptureKind::Logs)),
-            2 => (Probe::Review, After::Start(CaptureKind::Once)),
-            3 => (Probe::Review, After::Start(CaptureKind::DryRun)),
-            4 => (Probe::StopDaemon, After::StopDaemon),
-            _ => return Ok(()),
         };
-        self.pending = Some(Pending::start(self.path, probe, after)?);
-        self.show_output();
-        self.message(MENU[i]);
-        Ok(())
+        let res = screen.suspend_tui(self.path, dialog, self.state.mouse);
+        if !shutdown_requested() {
+            self.refresh(false)?;
+        }
+        res
     }
+}
+
+/// Wait for input and report a closed terminal. crossterm never returns from
+/// reading one, so it must not be asked to wait.
+#[cfg(unix)]
+fn input_closed(wait: Duration) -> bool {
+    let mut input = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized descriptor entry that outlives the call.
+    let ready = unsafe { libc::poll(&mut input, 1, wait.as_millis() as libc::c_int) };
+    ready > 0 && input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+#[cfg(not(unix))]
+fn input_closed(wait: Duration) -> bool {
+    let _ = event::poll(wait);
+    false
+}
+
+/// The review state and whether a review marked running really is.
+fn load_reviews(state_dir: &Path) -> a2review_core::Result<(StateStore, bool)> {
+    let running = |store: &StateStore| {
+        store
+            .data
+            .records
+            .values()
+            .any(|r| r.status == ReviewStatus::Running)
+    };
+    let store = StateStore::load(state_dir)?;
+    if !running(&store) {
+        return Ok((store, true));
+    }
+    // A live review holds this lock, so taking it proves an interruption.
+    let alive = ProcessLock::try_acquire(&state_dir.join("a2review.lock"))?.is_none();
+    if alive {
+        return Ok((store, true));
+    }
+    // It may have finished between the two reads.
+    Ok((StateStore::load(state_dir)?, false))
 }
 
 pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
@@ -569,54 +750,26 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     screen.enter(app.state.mouse).map_err(err)?;
-    let resume = match std::env::var("A2REVIEW_RESUME_STREAM").as_deref() {
-        Ok("watch") => Some(CaptureKind::Watch),
-        Ok("logs") => Some(CaptureKind::Logs),
-        _ => None,
-    };
-    if let Some(kind) = resume {
-        if let Err(e) = app.start_capture(kind, &binary) {
-            app.message(&e);
-        } else {
-            app.show_output();
-        }
+    if std::env::var_os("A2REVIEW_RESUME_STREAM").is_some_and(|v| v == "watch") {
+        // Set by dashboards up to 0.1.4 when an update interrupts their watch.
+        app.message("이 버전에는 Foreground Watch가 없습니다. a를 눌러 자동 리뷰를 켜세요.");
     }
     let mut draw = true;
     let mut last_reload = Instant::now();
-    let mut resume_after_update = None;
     while !shutdown_requested() {
-        draw |= app.poll_probe(&binary);
+        draw |= app.poll_probe();
         draw |= app.poll_update();
-        if let Some(replacement) = binary.replacement_generation() {
-            resume_after_update = app
-                .deferred_capture
-                .or(app.capture_kind)
-                .or(resume_after_update);
-            if app.rejected_update.as_deref() != Some(&replacement)
-                && binary.ready_replacement()
-                && app.pending.is_none()
-                && app.updater.is_none()
-                && matches!(app.capture_kind, None | Some(CaptureKind::Logs))
-            {
-                let mode = match resume_after_update {
-                    Some(CaptureKind::Watch) => Some("watch"),
-                    Some(CaptureKind::Logs) => Some("logs"),
-                    _ => None,
-                };
-                drop(app);
-                screen.leave().map_err(err)?;
-                return binary.relaunch(mode);
-            }
-        } else {
-            resume_after_update = None;
-            if let Some(kind) = app.deferred_capture.take()
-                && let Err(e) = app.start_capture(kind, &binary)
-            {
-                app.message(&e);
-            }
+        if let Some(replacement) = binary.replacement_generation()
+            && app.rejected_update.as_deref() != Some(&replacement)
+            && binary.ready_replacement()
+            && app.pending.is_none()
+            && app.updater.is_none()
+            && app.capture.is_none()
+        {
+            drop(app);
+            screen.leave().map_err(err)?;
+            return binary.relaunch();
         }
-        // Managed watch exits at its safe boundary. Keep polling events and
-        // rendering while it drains; never wait synchronously inside the UI.
         draw |= app.poll();
         draw |= app.poll_refresh();
         draw |= app.poll_opened();
@@ -645,9 +798,17 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             draw = true;
             continue;
         }
-        match event::poll(Duration::from_millis(40)) {
+        if input_closed(Duration::ZERO) {
+            break;
+        }
+        match event::poll(Duration::ZERO) {
             Ok(true) => {}
-            Ok(false) => continue,
+            Ok(false) => {
+                if input_closed(Duration::from_millis(40)) {
+                    break;
+                }
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -667,16 +828,33 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Action::Quit | Action::Stop if app.updater.is_some() => {
                 app.message("업데이트가 끝날 때까지 기다려 주세요.");
             }
+            // Leaving would kill the switch halfway.
+            Action::Quit if app.job_pending() => {
+                app.message("자동 리뷰 전환이 끝날 때까지 기다려 주세요.");
+            }
+            Action::Quit if app.reviewing_here() => {
+                app.state.confirm = Some(Confirm::Quit(app.target.clone()));
+            }
             Action::Quit => break,
-            Action::Stop => {
-                app.capture_kind = None;
-                app.deferred_capture = None;
-                resume_after_update = None;
-                if app.busy() {
-                    app.capture = None;
-                    app.pending = None;
-                    app.message("스트림을 중단했습니다.");
-                    app.refresh_now();
+            Action::Stop if app.reviewing_here() => {
+                app.state.confirm = Some(Confirm::Stop(app.target.clone()));
+            }
+            Action::Stop => app.stop_review(),
+            Action::Primary => {
+                if let Err(e) = app.primary(&binary) {
+                    app.message(&e);
+                }
+            }
+            Action::AutoReview => {
+                if let Err(e) = app.ask_auto_review(&binary) {
+                    app.message(&e);
+                }
+            }
+            Action::Accept | Action::Preview => {
+                match app.accept(action == Action::Preview, &binary) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => app.message(&e),
                 }
             }
             Action::ToggleMouse if app.state.mouse => {
@@ -692,6 +870,12 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Action::Refresh => {
                 app.reload();
                 app.refresh_now();
+                // Also rereads the account and the daemon, unless one is changing.
+                if app.pending.is_none()
+                    && let Err(e) = app.refresh(false)
+                {
+                    app.message(&e);
+                }
             }
             Action::OpenPr => {
                 if let Err(e) = app.open_pr() {
@@ -701,11 +885,12 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             Action::None => {}
         }
     }
-    // On a terminal shutdown, give the updater a brief opportunity to finish
+    // On a terminal shutdown (`q` waits for updates), give the updater a brief opportunity to finish
     // and keep draining the watch pipe while it releases its review lock.
     // A longer update may complete independently of this dashboard.
-    screen.leave().map_err(err)?;
-    if shutdown_requested() && app.updater.is_some() {
+    // A closed terminal cannot be restored, so report that only afterwards.
+    let left = screen.leave().map_err(err);
+    if app.updater.is_some() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.updater.is_some() && Instant::now() < deadline {
             app.poll_update();
@@ -714,5 +899,5 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         }
     }
     drop(app);
-    Ok(ExitCode::SUCCESS)
+    left.map(|()| ExitCode::SUCCESS)
 }

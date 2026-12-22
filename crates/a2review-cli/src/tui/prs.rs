@@ -3,8 +3,12 @@
 use super::*;
 use crate::tui::state::clean;
 use a2review_core::{
+    adapters::check_adapter_isolation,
     config::RepoConfig,
-    detect::{detect_impl_families_with_aliases, has_valid_cross_review_for_sha, is_docs_only},
+    detect::{
+        detect_impl_families_with_aliases, has_valid_cross_review_for_sha, is_docs_only,
+        select_eligible_reviewers,
+    },
     github::{GhClient, OPEN_PR_LIMIT},
     model::{ContextMode, GateStatus, PrInfo, ReviewRecord, ReviewStatus, Verdict},
     store::StateData,
@@ -15,6 +19,8 @@ use std::{
     time::Instant,
 };
 
+const DAILY_CAP: &str = "일일 한도";
+const INTERRUPTED: &str = "중단됨";
 const FETCH_THREADS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -33,6 +39,7 @@ type Wire = (
     String,
     bool,
     Option<Verdict>,
+    Vec<String>,
 );
 /// Ends one repository: slug, error, whether the PR list hit its limit.
 type End = (String, Option<String>, bool);
@@ -51,16 +58,25 @@ pub(super) struct PrRow {
     pub impl_known: bool,
     /// Verdict of a cross-model review comment already on this commit.
     pub reviewed: Option<Verdict>,
+    /// Reviewers the engine would try, in order; at most three fit a line.
+    pub reviewers: Vec<String>,
 }
 
 fn short(text: &str, chars: usize) -> String {
     clean(text).chars().take(chars).collect()
 }
 
-fn wire(cfg: &Config, repo: &str, pr: &PrInfo) -> Wire {
+fn wire(cfg: &Config, repo: &RepoConfig, isolated: &[&str], pr: &PrInfo) -> Wire {
     let found = detect_impl_families_with_aliases(pr, &cfg.model_aliases);
+    let reviewers = select_eligible_reviewers(
+        &found.families,
+        repo,
+        &cfg.reviewers,
+        cfg.allowed_reviewer_pairs.as_deref(),
+    )
+    .unwrap_or_default();
     (
-        repo.into(),
+        repo.repo.clone(),
         pr.number,
         short(&pr.title, 256),
         short(&pr.head_ref_oid, 40).to_ascii_lowercase(),
@@ -71,6 +87,12 @@ fn wire(cfg: &Config, repo: &str, pr: &PrInfo) -> Wire {
         short(&found.display_label(), 80),
         !found.families.is_empty(),
         has_valid_cross_review_for_sha(&pr.comments, &pr.head_ref_oid),
+        reviewers
+            .iter()
+            .filter(|r| isolated.contains(&r.id.as_str()))
+            .take(3)
+            .map(|r| short(&format!("{} ({})", r.id, r.model), 80))
+            .collect(),
     )
 }
 
@@ -80,16 +102,24 @@ pub(super) fn print_open_prs(path: &Path) -> Result<(), String> {
         return Ok(());
     };
     let repos: Vec<_> = cfg.repos.iter().filter(|r| r.enabled).collect();
+    // May start the reviewer CLI to read its version, so check each one once.
+    let isolated: Vec<&str> = cfg
+        .reviewers
+        .iter()
+        .filter(|r| r.enabled && check_adapter_isolation(r, &cfg.state_dir).is_ok())
+        .map(|r| r.id.as_str())
+        .collect();
     for batch in repos.chunks(FETCH_THREADS) {
         std::thread::scope(|scope| {
             for repo in batch {
-                let cfg = &cfg;
+                let (cfg, isolated) = (&cfg, &isolated);
                 scope.spawn(move || {
                     let mut out = String::new();
                     let end: End = match GhClient::new(&cfg.gh_bin).list_open_prs(&repo.repo) {
                         Ok(prs) => {
                             for pr in &prs {
-                                out += &serde_json::json!(wire(cfg, &repo.repo, pr)).to_string();
+                                out +=
+                                    &serde_json::json!(wire(cfg, repo, isolated, pr)).to_string();
                                 out.push('\n');
                             }
                             (repo.repo.clone(), None, prs.len() >= OPEN_PR_LIMIT)
@@ -131,6 +161,7 @@ impl Board {
                 impl_label: clean(&w.8),
                 impl_known: w.9,
                 reviewed: w.10,
+                reviewers: w.11.iter().map(|r| clean(r)).collect(),
             });
         } else if let Ok((repo, error, full)) = serde_json::from_str::<End>(line) {
             let rows = std::mem::take(&mut self.partial);
@@ -149,7 +180,15 @@ impl Board {
         }
     }
 
-    pub(super) fn cards(&self, cfg: &Config, data: &StateData, now: DateTime<Utc>) -> Vec<Card> {
+    /// `alive`: a review holds the lock now.
+    pub(super) fn cards(&self, cfg: &Config, data: &StateData, alive: bool) -> Vec<Card> {
+        // Only one review runs at a time; older running records were interrupted.
+        let live = data
+            .records
+            .values()
+            .filter(|r| alive && r.status == ReviewStatus::Running)
+            .map(|r| r.updated_at)
+            .max();
         let mut cards: Vec<Card> = cfg
             .repos
             .iter()
@@ -157,7 +196,7 @@ impl Board {
             .filter_map(|r| Some((r, self.rows.get(&r.repo)?)))
             .flat_map(|(repo, rows)| {
                 rows.iter()
-                    .map(move |row| Card::new(cfg, repo, row, data, now))
+                    .map(move |row| Card::new(cfg, repo, row, data, live))
             })
             .collect();
         cards.sort_by(|a, b| {
@@ -215,6 +254,14 @@ impl Refresh {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Primary {
+    Review,
+    Retry,
+    Open,
+    Detail,
+}
+
 /// Board sections, in display order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Group {
@@ -258,6 +305,24 @@ pub(super) struct Card {
 }
 
 impl Card {
+    /// What Enter does.
+    pub(super) fn primary(&self) -> Primary {
+        use ReviewStatus::*;
+        match self.group {
+            Group::Running => Primary::Detail,
+            Group::Waiting if self.label == DAILY_CAP => Primary::Detail,
+            Group::Waiting => Primary::Review,
+            Group::Done | Group::Excluded => Primary::Open,
+            // The states `review --force` accepts for the same commit.
+            Group::Attention => match self.record.as_ref().map(|r| r.status) {
+                Some(Failed | QuotaExceeded | AuthRequired | NeedsHuman | StaleHead | Running) => {
+                    Primary::Retry
+                }
+                _ => Primary::Open,
+            },
+        }
+    }
+
     pub(super) fn is(&self, repo: &str, number: u64) -> bool {
         self.row.number == number && self.row.repo.eq_ignore_ascii_case(repo)
     }
@@ -267,10 +332,10 @@ impl Card {
         repo: &RepoConfig,
         row: &PrRow,
         data: &StateData,
-        now: DateTime<Utc>,
+        live: Option<DateTime<Utc>>,
     ) -> Self {
         let record = current_record(cfg, repo, row, data);
-        let (group, label, reason) = classify(cfg, repo, row, record, data, now);
+        let (group, label, reason) = classify(cfg, repo, row, record, data, live);
         Self {
             row: row.clone(),
             group,
@@ -310,7 +375,7 @@ fn classify(
     row: &PrRow,
     record: Option<&ReviewRecord>,
     data: &StateData,
-    now: DateTime<Utc>,
+    live: Option<DateTime<Utc>>,
 ) -> (Group, &'static str, String) {
     use Group::*;
     let worktree = repo.context_mode == ContextMode::WorktreeReadonly;
@@ -354,20 +419,13 @@ fn classify(
         };
         return match r.status {
             ReviewStatus::Running => {
-                // One record covers every fallback reviewer, so allow for all of them.
-                let limit: u64 = cfg
-                    .reviewers
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .map(|r| r.timeout_secs)
-                    .sum();
-                if (now - r.updated_at).num_seconds() <= limit as i64 + 60 {
+                if live == Some(r.updated_at) {
                     (Running, "리뷰 중", "리뷰어의 판정을 기다립니다.".into())
                 } else {
                     (
                         Attention,
-                        "중단됨",
-                        "리뷰가 끝나지 않고 중단된 것으로 보입니다. PR을 직접 확인하세요.".into(),
+                        INTERRUPTED,
+                        "리뷰가 끝나기 전에 중단되었습니다. 다시 리뷰할 수 있습니다.".into(),
                     )
                 }
             }
@@ -476,7 +534,7 @@ fn classify(
     {
         return (
             Waiting,
-            "일일 한도",
+            DAILY_CAP,
             format!("오늘 리뷰 한도({cap}회)를 모두 썼습니다."),
         );
     }
@@ -507,6 +565,7 @@ pub(super) mod tests {
             impl_label: "Claude Code".into(),
             impl_known: true,
             reviewed: None,
+            reviewers: vec!["codex-cli (m)".into()],
         }
     }
 
@@ -537,7 +596,13 @@ pub(super) mod tests {
         .unwrap()
     }
 
-    fn sort(cfg: &Config, row: &PrRow, record: Option<ReviewRecord>) -> (Group, &'static str) {
+    fn sort_with(
+        cfg: &Config,
+        row: &PrRow,
+        record: Option<ReviewRecord>,
+        alive: bool,
+    ) -> (Group, &'static str) {
+        let live = record.as_ref().filter(|_| alive).map(|r| r.updated_at);
         let mut data = StateData::default();
         if let Some(r) = record {
             data.records
@@ -548,8 +613,12 @@ pub(super) mod tests {
             StateStore::skip_reason_key("demo/one", 7, HEAD),
             "draft".into(),
         );
-        let card = Card::new(cfg, &cfg.repos[0], row, &data, Utc::now());
+        let card = Card::new(cfg, &cfg.repos[0], row, &data, live);
         (card.group, card.label)
+    }
+
+    fn sort(cfg: &Config, row: &PrRow, record: Option<ReviewRecord>) -> (Group, &'static str) {
+        sort_with(cfg, row, record, true)
     }
 
     #[test]
@@ -630,10 +699,9 @@ pub(super) mod tests {
             sort(&cfg, &pushed, Some(record(Passed, now))).0,
             Group::Waiting
         );
-        // A killed review leaves its record running forever.
-        let old = now - chrono::Duration::days(1);
+        // A killed review leaves its record running; nobody holds the lock.
         assert_eq!(
-            sort(&cfg, &pr, Some(record(Running, old))),
+            sort_with(&cfg, &pr, Some(record(Running, now)), false),
             (Group::Attention, "중단됨")
         );
     }
@@ -671,6 +739,57 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn only_the_latest_running_record_is_the_live_review() {
+        let cfg = config("");
+        let mut board = Board::default();
+        let mut data = StateData::default();
+        for (number, age) in [(7, 600), (8, 0)] {
+            let pr = PrRow {
+                head: format!("{number}").repeat(40),
+                ..row("demo/one", number)
+            };
+            let mut r = record(
+                ReviewStatus::Running,
+                Utc::now() - chrono::Duration::seconds(age),
+            );
+            r.pr_number = number;
+            r.head_sha = pr.head.clone();
+            let key = StateStore::record_key(&pr.repo, number, &pr.head, &cfg.policy_version);
+            data.records.insert(key, r);
+            board.rows.entry(pr.repo.clone()).or_default().push(pr);
+        }
+        let labels = |alive| -> Vec<_> {
+            let cards = board.cards(&cfg, &data, alive);
+            cards.iter().map(|c| (c.row.number, c.label)).collect()
+        };
+        assert_eq!(labels(true), [(7, INTERRUPTED), (8, "리뷰 중")]);
+        assert_eq!(labels(false), [(8, INTERRUPTED), (7, INTERRUPTED)]);
+    }
+
+    #[test]
+    fn enter_retries_only_what_a_forced_review_accepts() {
+        use ReviewStatus::*;
+        for (status, group, primary) in [
+            (Failed, Group::Attention, Primary::Retry),
+            (NeedsHuman, Group::Attention, Primary::Retry),
+            (Running, Group::Attention, Primary::Retry),
+            (Running, Group::Running, Primary::Detail),
+            (ChangesRequested, Group::Attention, Primary::Open),
+            (DeterministicFailed, Group::Attention, Primary::Open),
+            (SameFamilyBlocked, Group::Attention, Primary::Open),
+            (Passed, Group::Done, Primary::Open),
+        ] {
+            let mut card = card("demo/one", 7, group);
+            card.record = Some(record(status, Utc::now()));
+            assert_eq!(card.primary(), primary, "{status:?}");
+        }
+        let mut waiting = card("demo/one", 7, Group::Waiting);
+        assert_eq!(waiting.primary(), Primary::Review);
+        waiting.label = DAILY_CAP;
+        assert_eq!(waiting.primary(), Primary::Detail);
+    }
+
     fn line(repo: &str, number: u64) -> String {
         let r = row(repo, number);
         let wire: Wire = (
@@ -685,6 +804,7 @@ pub(super) mod tests {
             r.impl_label,
             r.impl_known,
             r.reviewed,
+            r.reviewers,
         );
         serde_json::json!(wire).to_string()
     }
@@ -746,8 +866,22 @@ pub(super) mod tests {
             "body": format!("Implemented-By: {}", "\"가".repeat(500)),
         }))
         .unwrap();
-        let line = serde_json::json!(wire(&config(""), &"r".repeat(140), &pr)).to_string();
+        let mut cfg = config("");
+        cfg.reviewers = (0..3)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("r{i}"), "adapter": "custom", "family": "gpt",
+                    "model": "\"가".repeat(100), "enabled": true,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let repo = RepoConfig {
+            repo: "r".repeat(140),
+            ..cfg.repos[0].clone()
+        };
+        let line = serde_json::json!(wire(&cfg, &repo, &["r0", "r1", "r2"], &pr)).to_string();
         assert!(line.len() < 4096, "{}", line.len());
-        assert!(serde_json::from_str::<Wire>(&line).is_ok());
+        assert_eq!(serde_json::from_str::<Wire>(&line).unwrap().11.len(), 3);
     }
 }

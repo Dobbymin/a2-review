@@ -80,20 +80,6 @@ impl RunningBinary {
         false
     }
 
-    pub(crate) fn generation(&self) -> Option<String> {
-        #[cfg(unix)]
-        if let Some((_, (dev, ino))) = &self.installed {
-            return Some(format!("{dev}:{ino}"));
-        }
-        None
-    }
-
-    pub(crate) fn matches_tui_parent(&self) -> bool {
-        std::env::var("A2REVIEW_TUI_GENERATION")
-            .map(|expected| self.generation().as_deref() == Some(expected.as_str()))
-            .unwrap_or(true)
-    }
-
     /// The outer option distinguishes an update in progress from an install
     /// that the self-updater is not allowed to manage.
     pub(crate) fn admit_review(&self) -> Result<Option<Option<File>>, String> {
@@ -118,7 +104,7 @@ impl RunningBinary {
         Ok(Some(None))
     }
 
-    pub(crate) fn relaunch(&self, resume: Option<&str>) -> Result<ExitCode, String> {
+    pub(crate) fn relaunch(&self) -> Result<ExitCode, String> {
         #[cfg(unix)]
         if let Some((path, _)) = &self.installed {
             let lock = review_lock(path).map_err(|e| e.to_string())?;
@@ -129,12 +115,8 @@ impl RunningBinary {
             let mut command = Command::new(path);
             command.args(std::env::args_os().skip(1));
             command.env_remove("A2REVIEW_RESUME_STREAM");
-            if let Some(resume) = resume {
-                command.env("A2REVIEW_RESUME_STREAM", resume);
-            }
             return Err(format!("Could not restart A2Review: {}", command.exec()));
         }
-        let _ = resume;
         Err("Safe relaunch is unavailable.".into())
     }
 }

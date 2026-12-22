@@ -10,8 +10,8 @@ use ratatui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::tui::{
-    prs::{Card, Group},
-    state::{HitAreas, LogMode, MENU, State, View, clean},
+    prs::{Card, Group, Primary},
+    state::{Confirm, HitAreas, LogMode, MENU, State, View, clean},
 };
 
 /// List and detail side by side from this width; below it only the focused one.
@@ -20,14 +20,16 @@ const SPLIT_MIN_WIDTH: u16 = 80;
 const OUTPUT_MIN_HEIGHT: u16 = 12;
 const LOG_EVENTS: usize = 200;
 
-const BOARD_HINTS: [&str; 4] = [
-    "↑/↓ 이동  Enter 상세  o GitHub  r 새로고침  l 기록  , 실행·설정  ? 도움말  q 종료",
-    "Enter 상세  o GitHub  l 기록  , 실행  ? 도움말  q 종료",
-    "Enter 상세  , 실행  ? 도움말  q 종료",
+/// `{}` is what Enter does with the selected PR.
+const BOARD_HINTS: [&str; 5] = [
+    "Enter {}  → 상세  o GitHub  a 자동 리뷰  r 새로고침  l 기록  , 설정  ? 도움말  q 종료",
+    "Enter {}  o GitHub  a 자동 리뷰  l 기록  , 설정  ? 도움말  q 종료",
+    "Enter {}  a 자동 리뷰  , 설정  ? 도움말  q 종료",
+    "Enter {}  ? 도움말  q 종료",
     "? 도움말  q 종료",
 ];
 const DETAIL_HINTS: [&str; 2] = [
-    "↑/↓ 스크롤  ← 목록  o GitHub  l 기록  ? 도움말  q 종료",
+    "Enter {}  ↑/↓ 스크롤  ← 목록  o GitHub  l 기록  ? 도움말  q 종료",
     "← 목록  ? 도움말  q 종료",
 ];
 const LOG_HINTS: [&str; 2] = [
@@ -38,28 +40,25 @@ const MENU_HINTS: [&str; 2] = [
     "↑/↓ 이동  Enter 실행·전환  Esc 목록  ? 도움말  q 종료",
     "Esc 목록  ? 도움말  q 종료",
 ];
-const HELP: [(&str, &str); 14] = [
+const HELP: [(&str, &str); 16] = [
     ("↑ / ↓, j / k", "PR 이동, 상세·기록은 한 줄 스크롤"),
     ("PgUp / PgDn", "한 페이지 이동"),
     ("Home / End", "처음 / 끝"),
-    ("Enter / →", "선택한 PR 상세"),
+    ("Enter", "PR 상태에 맞는 동작: 리뷰, 다시 리뷰, GitHub"),
+    ("→", "선택한 PR 상세"),
+    ("a", "자동 리뷰 켜기·끄기"),
     ("← / Esc", "목록으로 돌아가기"),
     ("o", "선택한 PR을 GitHub에서 열기"),
     ("r", "PR 목록 새로고침 (60초마다 자동)"),
     ("l", "전체 기록 (e: 전체·오류만·실행 출력)"),
-    (",", "실행 메뉴와 저장소 켜기·끄기"),
-    ("x / Ctrl-c", "여기서 시작한 작업 중단"),
+    (",", "설정: 저장소, 계정, 업데이트"),
+    ("x / Ctrl-c", "여기서 시작한 리뷰 중단"),
     ("m", "마우스 켜기·끄기 (끄면 텍스트 복사 가능)"),
     ("Ctrl-d / Ctrl-u", "반 페이지 이동"),
     ("?", "이 도움말"),
     ("q", "종료"),
 ];
 const MENU_HELP: [&str; MENU.len()] = [
-    "대시보드를 여는 동안 활성 저장소를 계속 점검하고 리뷰합니다.",
-    "백그라운드 자동 리뷰를 켭니다. 이미 켜져 있으면 로그를 봅니다.",
-    "활성 저장소의 열린 PR을 한 번 점검하고 리뷰합니다.",
-    "모델 호출과 댓글 없이 어떤 리뷰를 할지 미리 봅니다.",
-    "백그라운드 자동 리뷰를 끄고 등록을 해제합니다.",
     "저장소를 추가, 삭제하거나 리뷰 방식을 바꿉니다.",
     "GitHub 계정에 로그인하거나 로그아웃합니다.",
     "새 버전을 확인하고 설치합니다.",
@@ -172,23 +171,36 @@ pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bo
         View::Menu => &MENU_HINTS,
     };
     frame.render_widget(
-        Paragraph::new(hint_text(hints, width)).style(styles.muted()),
+        Paragraph::new(hint_text(hints, enter_hint(state), width)).style(styles.muted()),
         footer,
     );
     if state.show_help {
         render_help(frame, &styles, area);
     }
+    if let Some(confirm) = &state.confirm {
+        render_confirm(frame, state, confirm, &styles, area);
+    }
 }
 
 /// The longest hint line that fits.
-fn hint_text(hints: &[&str], width: usize) -> String {
-    let last = hints.last().copied().unwrap_or_default();
+fn hint_text(hints: &[&str], enter: &str, width: usize) -> String {
+    let hints: Vec<_> = hints.iter().map(|h| h.replace("{}", enter)).collect();
     let hint = hints
         .iter()
-        .copied()
         .find(|hint| text_width(hint) < width)
-        .unwrap_or(last);
+        .or(hints.last())
+        .cloned()
+        .unwrap_or_default();
     truncate(&format!(" {hint}"), width)
+}
+
+fn enter_hint(state: &State) -> &'static str {
+    match state.selected().map(Card::primary) {
+        Some(Primary::Review) => "리뷰",
+        Some(Primary::Retry) => "다시 리뷰",
+        Some(Primary::Open) => "GitHub",
+        Some(Primary::Detail) | None => "상세",
+    }
 }
 
 fn render_header(frame: &mut Frame<'_>, state: &State, styles: &Styles, area: Rect) {
@@ -223,6 +235,18 @@ fn status_line(state: &State, width: usize) -> String {
         parts.pop();
     }
     truncate(&format!(" {}", parts.join(" · ")), width)
+}
+
+/// Whether automatic review is on, or `None` if that could not be read.
+pub(in crate::tui) fn daemon_on(raw: &str) -> Option<bool> {
+    let shown = short_daemon(raw);
+    if shown.starts_with('●') {
+        Some(true)
+    } else if shown.starts_with('○') || shown == "설치 안 됨" {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(in crate::tui) fn short_daemon(raw: &str) -> String {
@@ -298,7 +322,7 @@ fn repo_name(state: &State, card: &Card) -> String {
 
 fn menu_rows(state: &State, styles: &Styles, width: usize) -> Vec<Row> {
     let title = |text: &str| Row::Title(text.into(), styles.muted());
-    let mut rows = vec![title("실행")];
+    let mut rows = vec![title("관리")];
     let repos = state.repos.iter().map(|(repo, enabled)| {
         let (mark, word) = if *enabled {
             ("●", "켜짐")
@@ -361,7 +385,7 @@ fn render_list(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: 
     let selected = *selected;
     let menu = state.view == View::Menu;
     let title = if menu {
-        String::from(" 실행·설정 ")
+        String::from(" 설정 ")
     } else {
         let mut title = format!(" 열린 PR {} ", state.cards.len());
         if state.refreshing {
@@ -652,6 +676,100 @@ fn render_logs(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: 
     frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
+fn confirm_text(state: &State, confirm: &Confirm) -> (&'static str, Vec<String>, &'static str) {
+    const YES: &str = " Enter 확인 · Esc 취소 ";
+    let reviewing = state
+        .reviewing()
+        .map(|c| format!("{}#{}", c.row.repo, c.row.number));
+    match confirm {
+        Confirm::Review {
+            repo,
+            number,
+            title,
+            reviewers,
+            retry,
+        } => (
+            if *retry { " 다시 리뷰 " } else { " 리뷰 실행 " },
+            vec![
+                format!("{repo}#{number}  {title}"),
+                format!("리뷰어  {}", reviewers.join(", 실패하면 ")),
+                String::new(),
+                "PR의 diff를 모델 제공사에 보내고 사용 한도를 씁니다.".into(),
+                "결과는 GitHub PR에 댓글로 남습니다.".into(),
+            ],
+            " Enter 실행 · p 미리보기 · Esc 취소 ",
+        ),
+        Confirm::AutoOn { repos, interval } => (
+            " 자동 리뷰 켜기 ",
+            vec![
+                format!("켜진 저장소 {repos}개의 열린 PR을 {interval}마다 점검해 새 커밋을 리뷰합니다."),
+                "리뷰할 때마다 diff를 모델 제공사에 보내고 사용 한도를 쓰며, 결과를 PR 댓글로 남깁니다."
+                    .into(),
+                "대시보드를 닫아도 계속 실행됩니다.".into(),
+            ],
+            YES,
+        ),
+        Confirm::AutoOff => (
+            " 자동 리뷰 끄기 ",
+            match reviewing {
+                Some(pr) if !state.running => vec![
+                    format!("지금 끄면 진행 중인 리뷰({pr})가 중단됩니다."),
+                    "중단된 PR은 다시 리뷰해야 합니다.".into(),
+                ],
+                _ => vec!["새 커밋을 더 이상 자동으로 리뷰하지 않습니다.".into()],
+            },
+            YES,
+        ),
+        Confirm::Stop(pr) | Confirm::Quit(pr) => (
+            if matches!(confirm, Confirm::Stop(_)) {
+                " 리뷰 중단 "
+            } else {
+                " 종료 "
+            },
+            vec![
+                format!("진행 중인 리뷰({pr})가 중단되고 결과는 남지 않습니다."),
+                "이미 쓴 사용 한도는 돌아오지 않습니다. 나중에 다시 리뷰할 수 있습니다.".into(),
+            ],
+            YES,
+        ),
+    }
+}
+
+fn render_confirm(
+    frame: &mut Frame<'_>,
+    state: &State,
+    confirm: &Confirm,
+    styles: &Styles,
+    area: Rect,
+) {
+    let (title, text, keys) = confirm_text(state, confirm);
+    let width = area.width.min(68);
+    let inner = usize::from(width.saturating_sub(4));
+    let lines: Vec<Line> = text
+        .iter()
+        .flat_map(|t| wrap(&clean(t), inner))
+        .map(|l| Line::raw(format!(" {l}")))
+        .collect();
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+    // The keys are on the border, so a small terminal never cuts them off.
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(Line::styled(title, styles.strong(Color::Yellow)))
+                .title_bottom(Line::styled(keys, styles.strong(Color::Cyan)))
+                .border_style(styles.border(true)),
+        ),
+        rect,
+    );
+}
+
 fn render_help(frame: &mut Frame<'_>, styles: &Styles, area: Rect) {
     let key_width = HELP.iter().map(|(k, _)| text_width(k)).max().unwrap_or(0);
     let lines: Vec<String> = HELP
@@ -827,7 +945,7 @@ mod tests {
                 assert!(screen.contains(text), "{w}x{h} {text}\n{screen}");
             }
             let footer = rows.last().unwrap();
-            for key in ["Enter 상세", "o GitHub", ", 실행", "? 도움말", "q 종료"] {
+            for key in ["o GitHub", "a 자동 리뷰", ", 설정", "? 도움말", "q 종료"] {
                 assert!(footer.contains(key), "{w}x{h} {footer}");
             }
             // A message gets its own line and leaves the keys in place.
@@ -847,6 +965,7 @@ mod tests {
             for (w, h) in [(1, 1), (10, 3), (20, 5), (60, 20), (100, 30)] {
                 for help in [false, true] {
                     state.show_help = help;
+                    state.confirm = help.then_some(Confirm::AutoOff);
                     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
                     terminal
                         .draw(|frame| render(frame, &mut state, false))
@@ -859,6 +978,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_review_question_fits_the_screen_and_only_enter_accepts_it() {
+        let ask = || Confirm::Review {
+            repo: "demo/one".into(),
+            number: 7,
+            title: "긴 제목 ".repeat(20),
+            reviewers: vec!["codex-cli (model-x)".into(), "agy (model-y)".into()],
+            retry: false,
+        };
+        let mut state = board();
+        for (w, h) in [(50, 18), (80, 24), (120, 40)] {
+            state.confirm = Some(ask());
+            let screen = draw(&mut state, w, h).join("\n");
+            for text in [
+                "demo/one#7",
+                "codex-cli",
+                "댓글로",
+                "Enter 실행",
+                "p 미리보기",
+                "Esc 취소",
+            ] {
+                assert!(screen.contains(text), "{w}x{h} {text}\n{screen}");
+            }
+        }
+        // Unrelated keys neither answer the question nor reach the board.
+        for key in ['x', 'a', 'j', 'o', ' '] {
+            assert_eq!(press(&mut state, KeyCode::Char(key)), Action::None);
+            assert!(state.confirm.is_some());
+        }
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(state.key(alt_enter), Action::None);
+        assert_eq!(press(&mut state, KeyCode::Char('p')), Action::Preview);
+        assert_eq!(press(&mut state, KeyCode::Enter), Action::Accept);
+        assert_eq!(press(&mut state, KeyCode::Esc), Action::None);
+        assert!(state.confirm.is_none());
+        // A preview only makes sense for a review.
+        state.confirm = Some(Confirm::Stop("demo/one#7".into()));
+        assert_eq!(press(&mut state, KeyCode::Char('p')), Action::None);
+        assert!(state.confirm.is_some());
     }
 
     #[test]

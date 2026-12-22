@@ -1,13 +1,5 @@
 use std::path::Path;
 
-#[derive(Clone, Copy)]
-pub(crate) enum CaptureKind {
-    Watch,
-    Once,
-    DryRun,
-    Logs,
-}
-
 #[cfg(unix)]
 pub(crate) use unix::Capture;
 
@@ -20,12 +12,14 @@ impl Capture {
         Err("Updates are unavailable for this platform.".into())
     }
 
-    pub(crate) fn start(
+    pub(crate) fn start_review(
         _config: &Path,
-        _kind: CaptureKind,
-        _generation: Option<&str>,
+        _repo: &str,
+        _pr: u64,
+        _force: bool,
+        _dry_run: bool,
     ) -> Result<Self, String> {
-        Err("Captured streams require Unix process groups; use --plain on this platform.".into())
+        Err("리뷰 실행은 macOS와 Linux에서만 지원합니다.".into())
     }
 
     pub(crate) fn poll(
@@ -42,7 +36,7 @@ mod unix {
     use super::*;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::stream::finish_group;
-    use crate::stream::{log_command, stop_group, watch_command};
+    use crate::stream::{own_command, stop_group};
     use std::{
         io::{self, Read},
         os::{fd::AsRawFd, unix::process::CommandExt},
@@ -72,30 +66,24 @@ mod unix {
             Self::spawn_capture(command, None, false)
         }
 
-        pub(crate) fn start(
+        pub(crate) fn start_review(
             config: &Path,
-            kind: CaptureKind,
-            generation: Option<&str>,
+            repo: &str,
+            pr: u64,
+            force: bool,
+            dry_run: bool,
         ) -> Result<Self, String> {
-            let (command, temp) = match kind {
-                CaptureKind::Logs => (log_command()?, None),
-                kind => {
-                    let args: &[_] = match kind {
-                        CaptureKind::Watch => &[],
-                        CaptureKind::Once => &["--once"],
-                        CaptureKind::DryRun => &["--once", "--dry-run"],
-                        CaptureKind::Logs => unreachable!(),
-                    };
-                    let (mut cmd, temp) = watch_command(config, args)?;
-                    cmd.env("A2REVIEW_TUI_WATCH", "1");
-                    cmd.env_remove("A2REVIEW_TUI_GENERATION");
-                    if let Some(generation) = generation {
-                        cmd.env("A2REVIEW_TUI_GENERATION", generation);
-                    }
-                    (cmd, Some(temp))
-                }
-            };
-            Self::spawn(command, temp)
+            let (mut command, temp) = own_command(config)?;
+            command
+                .args(["review", &pr.to_string(), "--repo", repo])
+                .env("A2REVIEW_TUI_REVIEW", "1");
+            if force {
+                command.arg("--force");
+            }
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            Self::spawn(command, Some(temp))
         }
 
         pub(crate) fn spawn(

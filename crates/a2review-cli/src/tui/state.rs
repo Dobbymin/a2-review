@@ -6,19 +6,12 @@ use crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-use super::prs::Card;
+use super::prs::{Card, Group};
 
-pub(super) const MENU_UPDATE: usize = 7;
-pub(super) const MENU: [&str; 8] = [
-    "Foreground Watch",
-    "Background Daemon",
-    "One-shot Review",
-    "Dry-run Check",
-    "Daemon Stop",
-    "저장소 관리",
-    "GitHub 인증",
-    "업데이트 (Update)",
-];
+pub(super) const MENU_REPOS: usize = 0;
+pub(super) const MENU_AUTH: usize = 1;
+pub(super) const MENU_UPDATE: usize = 2;
+pub(super) const MENU: [&str; 3] = ["저장소 관리", "GitHub 인증", "업데이트 (Update)"];
 const MAX_LINES: usize = 1000;
 const MAX_CHARS: usize = 4096;
 
@@ -30,8 +23,29 @@ pub(super) enum View {
     /// The selected PR has the focus and scrolls.
     Detail,
     Logs,
-    /// Run menu and repository switches, until the settings screen replaces it.
+    /// Accounts, updates and repository switches.
     Menu,
+}
+
+/// A question that must be answered before something starts or stops.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Confirm {
+    /// The PR is fixed here; the selection may change while this is open.
+    Review {
+        repo: String,
+        number: u64,
+        title: String,
+        reviewers: Vec<String>,
+        retry: bool,
+    },
+    AutoOn {
+        repos: usize,
+        interval: String,
+    },
+    AutoOff,
+    /// The PR reviewed here, as `owner/repo#1`.
+    Stop(String),
+    Quit(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -52,6 +66,12 @@ pub(super) enum Action {
     Activate,
     Refresh,
     OpenPr,
+    /// Enter on a PR.
+    Primary,
+    AutoReview,
+    /// The open question was answered with yes / with a preview.
+    Accept,
+    Preview,
 }
 
 #[derive(Default)]
@@ -67,6 +87,7 @@ pub(super) struct State {
     pub view: View,
     pub log_mode: LogMode,
     pub show_help: bool,
+    pub confirm: Option<Confirm>,
     pub cards: Vec<Card>,
     pub card_index: usize,
     /// The user chose a PR; until then the most urgent one stays selected.
@@ -109,6 +130,7 @@ impl Default for State {
             view: View::Board,
             log_mode: LogMode::All,
             show_help: false,
+            confirm: None,
             cards: Vec::new(),
             card_index: 0,
             chosen: false,
@@ -220,6 +242,11 @@ impl State {
         }
     }
 
+    /// The PR being reviewed on this computer, by this dashboard or the daemon.
+    pub(super) fn reviewing(&self) -> Option<&Card> {
+        self.cards.iter().find(|c| c.group == Group::Running)
+    }
+
     pub(super) fn selected(&self) -> Option<&Card> {
         self.cards.get(self.card_index)
     }
@@ -294,6 +321,24 @@ impl State {
             // A message stays until the next key; the job output keeps a copy.
             self.status.clear();
         }
+        if self.confirm.is_some() {
+            if !press {
+                return Action::None;
+            }
+            // A quick Esc, Enter arrives as Alt+Enter and must not confirm.
+            let plain = event.modifiers.is_empty();
+            return match event.code {
+                KeyCode::Enter | KeyCode::Char('y') if plain => Action::Accept,
+                KeyCode::Char('p') if matches!(self.confirm, Some(Confirm::Review { .. })) => {
+                    Action::Preview
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'c' | 'q') => {
+                    self.confirm = None;
+                    Action::None
+                }
+                _ => Action::None,
+            };
+        }
         if event.modifiers.contains(KeyModifiers::CONTROL) {
             let half = (self.page() / 2).max(1);
             match event.code {
@@ -355,9 +400,14 @@ impl State {
             }
             KeyCode::Char(',') if self.view == View::Menu => self.view = View::Board,
             KeyCode::Char(',') => self.view = View::Menu,
-            KeyCode::Enter | KeyCode::Right
-                if self.view == View::Board && !self.cards.is_empty() =>
+            KeyCode::Char('a') => return Action::AutoReview,
+            KeyCode::Enter
+                if matches!(self.view, View::Board | View::Detail) && !self.cards.is_empty() =>
             {
+                self.chosen = true;
+                return Action::Primary;
+            }
+            KeyCode::Right if self.view == View::Board && !self.cards.is_empty() => {
                 self.chosen = true;
                 self.view = View::Detail;
             }
@@ -377,7 +427,7 @@ impl State {
     }
 
     pub fn click(&mut self, event: MouseEvent) -> Action {
-        if !self.mouse || self.show_help {
+        if !self.mouse || self.show_help || self.confirm.is_some() {
             return Action::None;
         }
         let pos = Position::new(event.column, event.row);

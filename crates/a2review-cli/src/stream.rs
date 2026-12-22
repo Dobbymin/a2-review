@@ -55,7 +55,8 @@ impl Streams {
         // Drop after the owned child group and its private temp files are gone.
         let _signals = ShutdownSignals::install().map_err(|e| e.to_string())?;
         let generation = self.interrupts.load(Ordering::Relaxed);
-        let (command, temp) = watch_command(config, args)?;
+        let (mut command, temp) = own_command(config)?;
+        command.arg("watch").args(args);
         let outcome = self.run(command, generation, "review", "검토를 중단했습니다.");
         let cleanup = temp
             .close()
@@ -131,10 +132,11 @@ impl Streams {
 }
 
 mod capture;
-pub(crate) use capture::{Capture, CaptureKind, sanitize_line};
+pub(crate) use capture::{Capture, sanitize_line};
 
 #[cfg(unix)]
-fn watch_command(config: &Path, args: &[&str]) -> Result<(Command, tempfile::TempDir), String> {
+/// This program with a private temporary directory, for `watch` or `review`.
+fn own_command(config: &Path) -> Result<(Command, tempfile::TempDir), String> {
     let bin = std::env::current_exe().map_err(|e| e.to_string())?;
     // If the child is interrupted inside an adapter, its prompt file need not
     // survive. Keep it (and other temporary files) private to this run.
@@ -147,8 +149,6 @@ fn watch_command(config: &Path, args: &[&str]) -> Result<(Command, tempfile::Tem
     command
         .arg("--config")
         .arg(config)
-        .arg("watch")
-        .args(args)
         .env("TMPDIR", temp.path());
     Ok((command, temp))
 }
