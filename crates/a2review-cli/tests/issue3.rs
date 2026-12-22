@@ -442,25 +442,6 @@ impl Terminal {
         self.master.as_mut().unwrap().write_all(keys).unwrap();
     }
 
-    fn wait_for_raw_input(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let fd = self.master.as_ref().unwrap().as_raw_fd();
-        loop {
-            let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
-            // SAFETY: fd is the fixture PTY; tcgetattr initializes attrs on success.
-            assert_eq!(unsafe { libc::tcgetattr(fd, attrs.as_mut_ptr()) }, 0);
-            let flags = unsafe { attrs.assume_init() }.c_lflag;
-            if flags & (libc::ICANON | libc::ISIG) == 0 {
-                return;
-            }
-            assert!(
-                self.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "terminal did not enter raw input mode"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn drain(&mut self) {
         let mut chunk = [0; 2048];
         match self.master.as_mut().unwrap().read(&mut chunk) {
@@ -563,26 +544,11 @@ fn repository_dialog_changes_context_toggles_and_removes() {
     let checkout = f.temp.join("local checkout");
     fs::create_dir(&checkout).unwrap();
 
-    let original = fs::read_to_string(f.config()).unwrap();
     let open = || {
         let mut cmd = f.command();
         cmd.args(["tui-dialog", "repos"]);
         Terminal::start(cmd)
     };
-    let mut terminal = open();
-    terminal.wait_for("리뷰 방식 바꾸기");
-    // The prompt draws before it enables raw input. In canonical mode
-    // Ctrl+C sends a signal instead of reaching the selector as a key.
-    terminal.wait_for_raw_input();
-    terminal.send(b"\x03");
-    assert!(terminal.wait_exit().success());
-    let returned = String::from_utf8_lossy(&terminal.buffer);
-    assert!(
-        returned.contains("\x1b[?25h"),
-        "cursor not restored: {returned:?}"
-    );
-    assert_eq!(fs::read_to_string(f.config()).unwrap(), original);
-
     let mut terminal = open();
     terminal.wait_for("리뷰 방식 바꾸기");
     terminal.send(b"\x1b[B\x1b[B\x1b[B\r");

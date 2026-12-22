@@ -808,6 +808,16 @@ fn repo_toggle_and_manage_suspend_and_resume() {
     terminal.wait_for("\x1b[?1049h");
     // Back on the screen the dialog was opened from.
     terminal.wait_for("저장소");
+
+    // Ctrl+C in a dialog cancels it: no change and no error.
+    let config = fs::read_to_string(f.config()).unwrap();
+    terminal.send(b"\r");
+    terminal.wait_for("연결된 저장소 관리");
+    terminal.send(b"\x03");
+    terminal.wait_for("\x1b[?1049h");
+    let screen = terminal.wait_for("종료");
+    assert!(!screen.contains("완료되지 않았습니다"), "{screen}");
+    assert_eq!(fs::read_to_string(f.config()).unwrap(), config);
     terminal.send(b"q");
     assert!(terminal.wait_exit().success());
 }

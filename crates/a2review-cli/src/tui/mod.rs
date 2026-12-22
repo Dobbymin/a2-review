@@ -37,7 +37,7 @@ use std::{
     io::{self, IsTerminal, Stdout},
     panic,
     path::Path,
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, ExitStatus},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -112,12 +112,25 @@ impl Screen {
             self.enter(mouse).map_err(err)?;
         }
         match outcome {
-            Ok(status) if status.success() => Ok(()),
+            Ok(status) if status.success() || interrupted(status) => Ok(()),
             Ok(status) => Err(format!("대화 작업이 완료되지 않았습니다 ({status}).")),
             Err(e) => Err(e.to_string()),
         }
     }
 }
+/// Ctrl+C in a dialog cancels it; dialoguer raises SIGINT on that key.
+fn interrupted(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGINT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.leave();
