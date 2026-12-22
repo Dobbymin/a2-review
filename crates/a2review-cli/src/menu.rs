@@ -102,10 +102,10 @@ pub(crate) fn review_config<'a>(
     status: Option<&AuthStatus>,
 ) -> Result<&'a Config, String> {
     if !matches!(status, Some(AuthStatus::LoggedIn(_))) {
-        return Err("먼저 GitHub 인증 상태를 확인하세요 (메뉴 7).".into());
+        return Err("먼저 GitHub에 로그인하세요.".into());
     }
     cfg.filter(|c| c.repos.iter().any(|r| r.enabled))
-        .ok_or_else(|| "활성 저장소가 없습니다. 저장소 관리(6)에서 추가하거나 활성화하세요.".into())
+        .ok_or_else(|| "활성 저장소가 없습니다. 저장소를 추가하거나 켜세요.".into())
 }
 
 pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
@@ -209,7 +209,7 @@ pub(crate) fn run_interactive(path: &Path) -> Result<ExitCode, String> {
             "8" => {
                 let binary = crate::update_runtime::RunningBinary::capture();
                 match crate::update_runtime::run_update(path) {
-                    Ok(()) if binary.replaced() => return binary.relaunch(None),
+                    Ok(()) if binary.replaced() => return binary.relaunch(),
                     result => result,
                 }
             }

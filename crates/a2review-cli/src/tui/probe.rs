@@ -11,7 +11,6 @@ pub(crate) enum Probe {
     Inspect,
     /// Prints one line per open PR instead of a single value.
     Prs,
-    Review,
     EnsureDaemon,
     StopDaemon,
 }
@@ -44,20 +43,17 @@ impl Probe {
         }
         let auth = auth.map_err(err)?;
         let cfg = menu::review_config(cfg.as_ref(), Some(&auth))?;
-        if matches!(self, Self::EnsureDaemon) {
-            let exe = std::env::current_exe().map_err(err)?;
-            return install_daemon(&exe, path, cfg.poll_interval_secs.max(15))
-                .map(Value::String)
-                .map_err(err);
-        }
-        Ok(Value::Null)
+        let exe = std::env::current_exe().map_err(err)?;
+        install_daemon(&exe, path, cfg.poll_interval_secs.max(15))
+            .map(Value::String)
+            .map_err(err)
     }
 }
 
 pub(super) enum After {
     Inspect(bool),
-    Start(CaptureKind),
-    StopDaemon,
+    /// Automatic review was switched on (or off).
+    Daemon(bool),
 }
 
 pub(super) struct Pending {

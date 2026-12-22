@@ -3,6 +3,8 @@ use crate::model::{ContextMode, ReviewInput, ReviewStatus};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -284,6 +286,40 @@ pub fn check_adapter_isolation(
     }
 }
 
+/// The running reviewer's process group, or 0.
+#[cfg(unix)]
+static REVIEWER_GROUP: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn stop_reviewer(signal: libc::c_int) {
+    let group = REVIEWER_GROUP.swap(0, Ordering::SeqCst);
+    // SAFETY: only async-signal-safe calls. The group is ours and unreaped
+    // while it is set; the re-raised signal then ends this process normally.
+    unsafe {
+        if group > 0 {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Reviewers run in their own process group, so ending this process would leave
+/// the model running. Call once in a process that runs reviews.
+pub fn stop_reviewer_with_process() {
+    #[cfg(unix)]
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: installs a handler that only uses async-signal-safe calls.
+        unsafe {
+            let handler = stop_reviewer as *const () as libc::sighandler_t;
+            // Keep signals the caller ignores, as with nohup.
+            if libc::signal(signal, handler) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
 pub fn run_reviewer(
     profile: &ReviewerProfile,
     prompt: &str,
@@ -534,6 +570,7 @@ fn capture_with(
     command.process_group(0);
     let mut child = command.spawn().map_err(|_| "Could not spawn reviewer")?;
     let pid = child.id() as libc::pid_t;
+    REVIEWER_GROUP.store(pid, Ordering::SeqCst);
     let mut can_signal = true;
     let result = (|| {
         let mut stdout = Vec::new();
@@ -595,6 +632,8 @@ fn capture_with(
         // unreaped. This cleans same-group descendants, not a containment sandbox.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
+    // Forget the group before reaping: the PID can be reused afterwards.
+    REVIEWER_GROUP.store(0, Ordering::SeqCst);
     let status = child.wait().map_err(|_| "Could not reap reviewer");
     match result {
         Ok((stdout, stderr)) => Ok((status?, stdout, stderr)),

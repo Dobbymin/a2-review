@@ -493,6 +493,8 @@ fn decide_with_runner(
                 | ReviewStatus::AuthRequired
                 | ReviewStatus::NeedsHuman
                 | ReviewStatus::StaleHead
+                // The caller holds the review lock, so this run was interrupted.
+                | ReviewStatus::Running
         );
         let retryable = matches!(
             prev.status,

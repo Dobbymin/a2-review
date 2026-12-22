@@ -39,6 +39,11 @@ case "$*" in
     if [ -f "$HOME/prs.json" ]; then /bin/cat "$HOME/prs.json"; else printf '%s\n' '[]'; fi
     ;;
   'pr view 7 --repo fixture-user/menu --web') ;;
+  'pr view 7 --repo fixture-user/menu --json '*) /bin/cat "$HOME/pr.json" ;;
+  'pr diff 7 --repo fixture-user/menu')
+    printf '%s\n' 'diff --git a/a b/a' '--- a/a' '+++ b/a' '@@ -1 +1 @@' '-x' '+y'
+    ;;
+  'pr comment 7 --repo fixture-user/menu --body-file '*) ;;
   *)
     printf '%s\n' 'gh fixture: unexpected arguments' >&2
     exit 91
@@ -113,13 +118,7 @@ case "$2" in
 esac
 "#;
 
-const LOG_STREAM: &str = r#"#!/bin/sh
-printf '%s %s\n' "$0" "$*" >> "$CALLS"
-printf '%s\n' "$$" > "$STREAM_PID"
-printf 'fixture-daemon-stream-open\n'
-printf '\033]0;fixture-title-should-not-appear\007fixture-stderr-%s\n' "$$" >&2
-exec /bin/sleep 20
-"#;
+const SHA: &str = "1234567890abcdef1234567890abcdef12345678";
 
 struct Fixture {
     temp: PathBuf,
@@ -152,8 +151,6 @@ impl Fixture {
         f.stub("id", "#!/bin/sh\n[ \"$1\" = -u ] && printf '501\\n'\n");
         f.stub("launchctl", LAUNCHCTL);
         f.stub("systemctl", SYSTEMCTL);
-        f.stub("tail", LOG_STREAM);
-        f.stub("journalctl", LOG_STREAM);
         fs::write(f.temp.join("auth"), "logged-in\n").unwrap();
         f
     }
@@ -195,13 +192,46 @@ impl Fixture {
             .env("LC_ALL", "POSIX")
             .env("CALLS", self.temp.join("calls"))
             .env("AUTH_STATE", self.temp.join("auth"))
-            .env("DAEMON_STATE", self.temp.join("daemon"))
-            .env("STREAM_PID", self.temp.join("stream-pid"));
+            .env("DAEMON_STATE", self.temp.join("daemon"));
         cmd
     }
 
     fn menu_config(&self) {
         fs::write(self.config(), "[[repos]]\nrepo = \"fixture-user/menu\"\n").unwrap();
+    }
+
+    /// PR 7 waits for a review by a fixture model, which runs while `hold` exists.
+    fn waiting_pr(&self) {
+        let pr = serde_json::json!({
+            "number": 7, "title": "waiting-change", "isDraft": false,
+            "isCrossRepository": false, "headRefOid": SHA, "baseRefOid": "b".repeat(40),
+            "body": "Implemented-By: Claude Code",
+        });
+        fs::write(self.temp.join("pr.json"), pr.to_string()).unwrap();
+        fs::write(self.temp.join("prs.json"), format!("[{pr}]")).unwrap();
+        let home = self.temp.display();
+        self.stub(
+            "model",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' $$ > '{home}/model-pid'\n\
+                 while [ -e '{home}/hold' ]; do /bin/sleep 0.05; done\n\
+                 printf '%s\\n' '{{\"verdict\":\"PASS\",\"findings\":[],\"checked_risks\":[\"fixture\"]}}'\n"
+            ),
+        );
+        fs::write(
+            self.config(),
+            format!(
+                "[[repos]]\nrepo = \"fixture-user/menu\"\n\n[[reviewers]]\nid = \"fixture-model\"\n\
+                 adapter = \"custom\"\nfamily = \"gpt\"\nmodel = \"m1\"\nbin = \"{home}/bin/model\"\n\
+                 args_template = [\"{{{{model}}}}\"]\nenabled = true\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn calls(&self, call: &str) -> usize {
+        let calls = fs::read_to_string(self.temp.join("calls")).unwrap_or_default();
+        calls.lines().filter(|line| line.contains(call)).count()
     }
 }
 
@@ -364,6 +394,39 @@ impl Terminal {
         }
     }
 
+    /// Wait for an effect outside the screen, reading like a real terminal.
+    fn until(&mut self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            self.drain();
+            assert!(
+                Instant::now() < deadline,
+                "{what}:\n{}",
+                String::from_utf8_lossy(&self.buffer)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Answer the review question with yes and wait for the fixture model.
+    fn start_held_review(&mut self, f: &Fixture) -> libc::pid_t {
+        fs::write(f.temp.join("hold"), "").unwrap();
+        self.send(b"\r");
+        self.wait_for("fixture-model");
+        self.send(b"\r");
+        let path = f.temp.join("model-pid");
+        self.until("model did not start", || {
+            fs::read_to_string(&path).is_ok_and(|pid| pid.ends_with('\n'))
+        });
+        self.observe_owned_group(&path)
+    }
+
+    fn until_gone(&mut self, pid: libc::pid_t) {
+        // SAFETY: only checks existence of the owned fixture process.
+        self.until("model still running", || unsafe { libc::kill(pid, 0) } != 0);
+        self.owned_group = None;
+    }
+
     fn pid(&self) -> libc::pid_t {
         self.child.id().try_into().unwrap()
     }
@@ -445,48 +508,181 @@ fn dashboard_restores_terminal_and_reopens_after_verified_binary_replacement() {
 }
 
 #[test]
-fn update_during_pending_watch_reopens_tui_before_starting_watch() {
+fn a_waiting_pr_is_previewed_and_reviewed_only_after_the_question() {
     let f = Fixture::new();
-    f.menu_config();
+    f.waiting_pr();
+    let mut terminal = Terminal::start(f.command(), 80, 24);
+    terminal.wait_for("menu#7");
+    // Cancel: nothing runs.
+    terminal.send(b"\r");
+    terminal.wait_for("fixture-model");
+    terminal.send(b"\x1b");
+    thread::sleep(Duration::from_millis(200));
+    assert!(!f.temp.join("model-pid").exists());
+    // Preview: no model, no comment.
+    terminal.send(b"\r");
+    terminal.wait_for("fixture-model");
+    terminal.send(b"p");
+    terminal.wait_for("미리보기가");
+    assert!(!f.temp.join("model-pid").exists());
+    assert_eq!(f.calls("gh pr comment 7"), 0);
+    // Enter twice reviews the PR and posts one comment.
+    terminal.send(b"\r");
+    terminal.wait_for("fixture-model");
+    terminal.send(b"\r");
+    terminal.until("comment was not posted", || f.calls("gh pr comment 7") == 1);
+    terminal.wait_for("상세에서");
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
+    assert_eq!(f.calls("gh pr comment 7"), 1);
+}
+
+#[test]
+fn a_review_blocked_by_another_process_is_reported_as_not_run() {
+    let f = Fixture::new();
+    f.waiting_pr();
+    let state_dir = f.temp.join(".cache/a2review");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = File::create(state_dir.join("a2review.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut terminal = Terminal::start(f.command(), 100, 30);
+    terminal.wait_for("menu#7");
+    terminal.send(b"\r");
+    terminal.wait_for("fixture-model");
+    terminal.send(b"\r");
+    // In the output first, then as the result once the job has ended.
+    terminal.wait_for("시작하지");
+    terminal.wait_for("시작하지");
+    assert!(!f.temp.join("model-pid").exists());
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
+}
+
+#[test]
+fn stopping_a_review_asks_first_stops_the_model_and_allows_a_retry() {
+    let f = Fixture::new();
+    f.waiting_pr();
+    let mut terminal = Terminal::start(f.command(), 100, 30);
+    terminal.wait_for("menu#7");
+    let model = terminal.start_held_review(&f);
+    for key in [b"q", b"x"] {
+        terminal.send(key);
+        terminal.wait_for("한도는");
+        terminal.send(b"\x1b");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // SAFETY: only checks existence of the owned fixture process.
+    assert_eq!(unsafe { libc::kill(model, 0) }, 0);
+    terminal.send(b"x");
+    terminal.wait_for("한도는");
+    terminal.send(b"\r");
+    terminal.until_gone(model);
+    terminal.wait_for("중단됨");
+    // The interrupted commit can be reviewed again.
+    fs::remove_file(f.temp.join("hold")).unwrap();
+    terminal.send(b"\r");
+    terminal.wait_for("fixture-model");
+    terminal.send(b"\r");
+    terminal.until("retry did not finish", || f.calls("gh pr comment 7") == 1);
+    terminal.wait_for("상세에서");
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
+}
+
+#[test]
+fn termination_during_a_review_stops_the_model_and_restores_the_terminal() {
+    let f = Fixture::new();
+    f.waiting_pr();
+    let mut terminal = Terminal::start(f.command(), 100, 30);
+    terminal.wait_for("menu#7");
+    let model = terminal.start_held_review(&f);
+    terminal.signal(libc::SIGTERM);
+    let _ = terminal.wait_exit();
+    terminal.until_gone(model);
+    let transcript = String::from_utf8_lossy(&terminal.buffer);
+    assert!(transcript.contains("\x1b[?1049l"), "{transcript}");
+}
+
+#[test]
+fn closing_the_terminal_ends_the_dashboard_and_its_review() {
+    let f = Fixture::new();
+    f.waiting_pr();
+    let mut terminal = Terminal::start(f.command(), 100, 30);
+    terminal.wait_for("menu#7");
+    let model = terminal.start_held_review(&f);
+    drop(terminal.master.take());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // SAFETY: only checks existence of the owned fixture process.
+    while terminal.child.try_wait().unwrap().is_none() || unsafe { libc::kill(model, 0) } == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "still running without a terminal"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    terminal.owned_group = None;
+}
+
+#[test]
+fn updates_do_not_interrupt_a_running_review() {
+    let f = Fixture::new();
+    f.waiting_pr();
     let binary = f.temp.join("bin/a2review");
     let replacement = f.temp.join("bin/a2review-next");
     fs::copy(env!("CARGO_BIN_EXE_a2review"), &binary).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_a2review"), &replacement).unwrap();
-    let pause = r#"case "$*" in 'auth status '*)
-      if [ -e "$HOME/hold-probe" ]; then
-        : > "$HOME/probe-is-held"
-        while [ -e "$HOME/hold-probe" ]; do /bin/sleep 0.02; done
-      fi
-      ;;
-    esac
-    "#;
-    f.stub(
-        "gh",
-        &GH.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{pause}"), 1),
-    );
-    let mut cmd = f.command_at(&binary);
-    cmd.arg("--config").arg(f.config()).env("NO_COLOR", "1");
-    let mut terminal = Terminal::start(cmd, 110, 30);
-    terminal.wait_for("fixture-user");
-    fs::write(f.temp.join("hold-probe"), "").unwrap();
-    terminal.send(b",\r");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !f.temp.join("probe-is-held").exists() {
-        // Keep reading like a real terminal: a full PTY buffer would block
-        // the dashboard's next draw and with it the key that starts the probe.
-        terminal.drain();
-        assert!(
-            Instant::now() < deadline,
-            "watch probe did not start:\n{}",
-            String::from_utf8_lossy(&terminal.buffer)
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    let mut command = f.command_at(&binary);
+    command.arg("--config").arg(f.config());
+    let mut terminal = Terminal::start(command, 120, 30);
+    terminal.wait_for("menu#7");
+    let model = terminal.start_held_review(&f);
+
+    // The update runner reads this invalid config before accessing releases.
+    // The request exercises the real command with no network or installation.
+    let config = fs::read(f.config()).unwrap();
+    fs::write(f.config(), "[invalid\n").unwrap();
+    terminal.send(b",jj\r");
+    terminal.wait_for("parse");
+    terminal.wait_for("실패:");
+    fs::write(f.config(), config).unwrap();
+
+    // Fixture stands in for an activated release: reopen only after the review.
     fs::rename(replacement, binary).unwrap();
-    fs::remove_file(f.temp.join("hold-probe")).unwrap();
+    let reopened = Instant::now() + Duration::from_millis(600);
+    terminal.until("waiting", || Instant::now() >= reopened);
+    // SAFETY: only checks existence of the owned fixture process.
+    assert_eq!(unsafe { libc::kill(model, 0) }, 0);
+    assert!(!String::from_utf8_lossy(&terminal.buffer).contains("\x1b[?1049l"));
+    fs::remove_file(f.temp.join("hold")).unwrap();
     terminal.wait_for("\x1b[?1049l");
     terminal.wait_for("\x1b[?1049h");
-    terminal.wait_for("interval=60s");
+    terminal.owned_group = None;
+    assert_eq!(f.calls("gh pr comment 7"), 1);
+    terminal.send(b"q");
+    assert!(terminal.wait_exit().success());
+}
+
+#[test]
+fn automatic_review_is_switched_only_after_the_question() {
+    let f = Fixture::new();
+    f.menu_config();
+    let daemon = f.temp.join("daemon");
+    let mut terminal = Terminal::start(f.command(), 110, 30);
+    terminal.wait_for("fixture-user");
+    terminal.send(b"a");
+    terminal.wait_for("닫아도");
+    terminal.send(b"\x1b");
+    thread::sleep(Duration::from_millis(300));
+    assert!(!daemon.exists());
+    terminal.send(b"a");
+    terminal.wait_for("닫아도");
+    terminal.send(b"\r");
+    terminal.until("daemon was not installed", || daemon.exists());
+    terminal.wait_for("●");
+    terminal.send(b"a");
+    terminal.wait_for("커밋을");
+    terminal.send(b"\r");
+    terminal.until("daemon was not removed", || !daemon.exists());
     terminal.send(b"q");
     assert!(terminal.wait_exit().success());
 }
@@ -495,7 +691,7 @@ fn update_during_pending_watch_reopens_tui_before_starting_watch() {
 fn board_shows_open_prs_with_reasons_and_restores_terminal_on_quit() {
     let f = Fixture::new();
     f.menu_config();
-    let sha = "1234567890abcdef1234567890abcdef12345678";
+    let sha = SHA;
     let pr = |number: u64, title: &str, draft: bool| {
         serde_json::json!({
             "number": number, "title": title, "isDraft": draft, "isCrossRepository": false,
@@ -582,34 +778,6 @@ fn plain_ci_and_json_keep_non_dashboard_output() {
 }
 
 #[test]
-fn dashboard_update_is_visible_and_runs_without_stopping_watch() {
-    let f = Fixture::new();
-    f.menu_config();
-    let binary = f.temp.join("bin/a2review");
-    fs::copy(env!("CARGO_BIN_EXE_a2review"), &binary).unwrap();
-    let mut command = f.command_at(&binary);
-    command.arg("--config").arg(f.config());
-    let mut terminal = Terminal::start(command, 120, 30);
-    terminal.wait_for("열린");
-    terminal.send(b",\r");
-    terminal.wait_for("watchstarted");
-    terminal.send(b",");
-    terminal.wait_for("(Update)");
-
-    // The update runner reads this invalid config before accessing releases.
-    // The request exercises the real command with no network or installation.
-    fs::write(f.config(), "[invalid\n").unwrap();
-    terminal.send(b"jjjjjjj\r");
-    terminal.wait_for("parse");
-    terminal.wait_for("실패:");
-    fs::write(f.config(), "[[repos]]\nrepo = \"fixture-user/menu\"\n").unwrap();
-    terminal.send(b"x");
-    terminal.wait_for("중단했습니다.");
-    terminal.send(b"q");
-    assert!(terminal.wait_exit().success());
-}
-
-#[test]
 fn plain_update_is_visible_and_uses_the_update_runner() {
     let f = Fixture::new();
     f.menu_config();
@@ -631,7 +799,6 @@ fn repo_toggle_and_manage_suspend_and_resume() {
     f.menu_config();
     let mut terminal = Terminal::start(f.command(), 110, 30);
     terminal.wait_for("열린");
-    // The repositories follow the eight actions.
     terminal.send(b",\x1b[F\r");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !fs::read_to_string(f.config())
@@ -644,7 +811,7 @@ fn repo_toggle_and_manage_suspend_and_resume() {
     }
 
     // SGR left click on "저장소 관리": below the header, border and title.
-    terminal.send(b"\x1b[<0;6;9M\r");
+    terminal.send(b"\x1b[<0;6;4M\r");
     terminal.wait_for("\x1b[?1049l");
     terminal.wait_for("Manage connected repositories");
     terminal.send(b"\x1b");
@@ -656,81 +823,12 @@ fn repo_toggle_and_manage_suspend_and_resume() {
 }
 
 #[test]
-fn daemon_log_stream_stops_and_termination_restores_terminal() {
-    let f = Fixture::new();
-    f.menu_config();
-    fs::write(f.temp.join("daemon"), "").unwrap();
-    let mut terminal = Terminal::start(f.command(), 110, 30);
-    terminal.wait_for("열린");
-    terminal.send(b",j\r");
-    terminal.wait_for("fixture-daemon-stream-open");
-    let first = terminal.observe_owned_group(&f.temp.join("stream-pid"));
-    // The second pipe must render while the writer is still alive, without OSC.
-    // stdout/stderr ordering is unspecified, so search the whole transcript.
-    let marker = format!("fixture-stderr-{first}");
-    terminal.cursor = 0;
-    terminal.wait_for(&marker);
-    terminal.send(b"x");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    // SAFETY: only checks existence of the owned fixture group leader.
-    while unsafe { libc::kill(first, 0) } == 0 {
-        terminal.drain();
-        assert!(Instant::now() < deadline, "log stream did not stop");
-        thread::sleep(Duration::from_millis(10));
-    }
-    terminal.owned_group = None;
-    // Explicitly go back to the daemon item regardless of where stop leaves focus.
-    // The first stream's output is still on screen, so wait for the new process.
-    let pid_file = f.temp.join("stream-pid");
-    fs::remove_file(&pid_file).unwrap();
-    terminal.send(b",kkkkkkj\r");
-    while fs::read_to_string(&pid_file).map_or(true, |pid| !pid.ends_with('\n')) {
-        terminal.drain();
-        assert!(Instant::now() < deadline, "log stream did not restart");
-        thread::sleep(Duration::from_millis(10));
-    }
-    let second = terminal.observe_owned_group(&f.temp.join("stream-pid"));
-    terminal.signal(libc::SIGTERM);
-    let _ = terminal.wait_exit();
-    // SAFETY: only checks existence of the owned fixture group leader.
-    assert_eq!(unsafe { libc::kill(second, 0) }, -1);
-    assert!(
-        f.temp.join("daemon").exists(),
-        "log viewing stopped the daemon"
-    );
-    let transcript = String::from_utf8_lossy(&terminal.buffer);
-    assert!(transcript.contains("\x1b[?1049l"), "{transcript}");
-    assert!(
-        !transcript.contains("fixture-title-should-not-appear"),
-        "{transcript}"
-    );
-}
-
-#[test]
-fn foreground_and_one_shot_actions_use_the_review_stream() {
-    let f = Fixture::new();
-    f.menu_config();
-    let mut terminal = Terminal::start(f.command(), 110, 30);
-    terminal.wait_for("열린");
-    terminal.send(b",\r");
-    terminal.wait_for("watchstarted");
-    terminal.send(b"x");
-    terminal.wait_for("중단했습니다.");
-    terminal.send(b",jj\r");
-    terminal.wait_for("종료되었습니다.");
-    terminal.send(b",j\r");
-    terminal.wait_for("종료되었습니다.");
-    terminal.send(b"q");
-    assert!(terminal.wait_exit().success());
-}
-
-#[test]
 fn term_while_suspended_keeps_the_main_screen() {
     let f = Fixture::new();
     f.menu_config();
     let mut terminal = Terminal::start(f.command(), 110, 30);
     terminal.wait_for("열린");
-    terminal.send(b",jjjjjj\r");
+    terminal.send(b",j\r");
     terminal.wait_for("\x1b[?1049l");
     terminal.wait_for("gh 로그아웃을 진행할까요?");
     assert_eq!(

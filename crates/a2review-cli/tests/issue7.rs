@@ -683,7 +683,7 @@ fn auth_quota_and_stale_head_do_not_consume_review_rounds() {
         let new_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         f.pr(new_head, Some(false), None, &[]);
         let report = f.review();
-        assert_eq!(report["status"], "passed", "{status}");
+        assert_eq!(report["status"], "passed", "{status}: {report}");
         assert_eq!(report["round_number"], 1, "{status}");
     }
 }

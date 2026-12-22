@@ -6,6 +6,7 @@ mod tui;
 mod update;
 mod update_runtime;
 
+use a2review_core::adapters::stop_reviewer_with_process;
 use a2review_core::config::{Config, default_config_path, init_config};
 use a2review_core::daemon::{daemon_status, install_daemon, uninstall_daemon};
 use a2review_core::doctor::{CheckSeverity, run_doctor};
@@ -251,9 +252,7 @@ fn run_watch_loop(
     let load = || Config::load(cfg_path).map_err(|e| e.to_string());
     let mut cfg = load()?;
     let binary = update_runtime::RunningBinary::capture();
-    if !binary.matches_tui_parent() {
-        return Ok(ExitCode::SUCCESS);
-    }
+    stop_reviewer_with_process();
     let opts = ReviewOptions {
         dry_run,
         force: false,
@@ -299,10 +298,7 @@ fn run_watch_loop(
     }
     loop {
         if binary.ready_replacement() {
-            if std::env::var_os("A2REVIEW_TUI_WATCH").is_some() {
-                return Ok(ExitCode::SUCCESS);
-            }
-            return binary.relaunch(None);
+            return binary.relaunch();
         }
         let Some(review) = binary.admit_review()? else {
             thread::sleep(Duration::from_millis(250));
@@ -457,6 +453,7 @@ fn run() -> std::result::Result<ExitCode, String> {
                 );
             };
             let target_repo = resolve_repo(&cfg, repo.as_deref())?;
+            stop_reviewer_with_process();
             let mut logger = |msg: &str| {
                 if !json {
                     log_line(msg);
@@ -474,6 +471,13 @@ fn run() -> std::result::Result<ExitCode, String> {
                 &mut logger,
             )
             .map_err(|e| e.to_string())?;
+            // The dashboard must not take a skipped run for a finished review.
+            if reports.is_empty() && std::env::var_os("A2REVIEW_TUI_REVIEW").is_some() {
+                return Err(
+                    "리뷰를 시작하지 못했습니다. 다른 리뷰가 실행 중이거나 저장소가 꺼져 있습니다."
+                        .into(),
+                );
+            }
             if json {
                 println!(
                     "{}",

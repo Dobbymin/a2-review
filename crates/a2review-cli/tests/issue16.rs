@@ -52,7 +52,6 @@ fn foreground_watch_reexecs_replacement_with_original_arguments() {
             .arg("--config")
             .arg(&config)
             .args(["watch", "--interval", "30", "--dry-run"])
-            .env_remove("A2REVIEW_TUI_WATCH")
             .stdin(Stdio::null())
             .stdout(File::create(&log).unwrap())
             .spawn()

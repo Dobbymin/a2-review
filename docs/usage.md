@@ -29,7 +29,7 @@ Running `a2review` in an interactive terminal launches the fullscreen dashboard:
 
 - On first run, A2Review offers to open the GitHub browser login (`gh`) and lets you select repositories for the active `github.com` account. Filter by keyword, move with arrow keys, mark with `Space`, and save with `Enter` (or enter `owner/repo` manually).
 - Saving creates `~/.config/a2review/config.toml`; cancelling repository selection does not create this config.
-- Newly added repositories default to **`diff-only`** context. Connecting a repository does not start a reviewer immediately, but an **already running daemon** will pick up its PRs on the next poll. Before enabling private repositories, verify which reviewer CLIs are enabled and preview with **Dry-run Check**.
+- Newly added repositories default to **`diff-only`** context. Connecting a repository does not start a reviewer immediately, but an **already running daemon** will pick up its PRs on the next poll. Before enabling private repositories, verify which reviewer CLIs are enabled and preview a PR with `Enter`, then `p`.
 
 ### PR board
 
@@ -47,26 +47,30 @@ The first screen groups the open PRs of your enabled repositories by state. The 
 | --- | --- |
 | `↑` / `↓` | Move between PRs; scroll one line in the detail and log views |
 | `PgUp` / `PgDn`, `Home` / `End` | Move one page; jump to the start / end |
-| `Enter` / `→` | Open the selected PR's detail |
+| `Enter` | Act on the selected PR: review a waiting PR, review a failed or interrupted one again, open the others on GitHub |
+| `→` | Open the selected PR's detail |
+| `a` | Turn automatic review (the daemon) on or off |
 | `←` / `Esc` | Back to the list |
 | `o` | Open the selected PR on GitHub |
 | `r` | Refresh the PR list |
 | `l` | Full log; `e` switches between all events, errors only and job output |
-| `,` | **실행·설정** (run and settings): actions and repository switches; `Enter` runs or toggles |
-| `x` / `Ctrl+C` | Stop the job started from the dashboard |
+| `,` | **설정** (settings): accounts, updates and repository switches |
+| `x` / `Ctrl+C` | Stop the review started from the dashboard |
 | `?` | Show all keys (any key closes it) |
 | `m` | Release mouse capture for terminal text selection |
 | `q` | Quit and restore terminal |
 
 `j` / `k`, `g` / `G` and `Ctrl-d` / `Ctrl-u` also work.
 
+- A review asks first and names the PR and the reviewers. `Enter` runs it, `p` only previews it (no model call, no comment) and `Esc` cancels. Turning automatic review on or off, stopping a review, and quitting during one also ask.
+- Only one review runs at a time. If another one is running, the dashboard says so and does not queue yours.
 - The PR list is read from GitHub when the dashboard opens, when a job started here ends, and every 60 seconds, up to 30 PRs per repository. A repository that cannot be read keeps its previous rows, with a notice below the list.
 - From 80 columns the list and the detail sit side by side; below that one is shown at a time.
 - Output of a running job appears in the lower part of the screen; `l` shows its latest 1,000 lines.
 - Use `a2review --plain` for the line-oriented menu (also used automatically for redirected streams, CI, and `TERM=dumb`).
 - `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.
 - `a2review --json` is shorthand for `a2review status --json`.
-- **Interrupt behavior (macOS/Linux):** `Ctrl+C` stops foreground work or detaches from a background log stream. **Detaching does not stop the installed daemon.** Use **Daemon Stop** on the `,` screen or `a2review daemon uninstall` to stop and unregister it.
+- **Interrupt behavior (macOS/Linux):** stopping a review, by `x`, `Ctrl+C` or quitting, also stops its model process. The PR is then shown as interrupted and can be reviewed again. **Closing the dashboard does not stop automatic review.** Press `a` or run `a2review daemon uninstall` to turn it off.
 
 ## 3. Authentication & Repository Management
 
