@@ -104,6 +104,7 @@ pub(super) struct State {
     pub reviewers: Vec<Reviewer>,
     /// Severity and detail per reviewer id, read when the settings open.
     pub reviewer_checks: HashMap<String, (CheckSeverity, String)>,
+    pub checking_reviewers: bool,
     /// List title and warning, derived from the last refresh.
     pub refreshing: bool,
     pub updated: String,
@@ -148,6 +149,7 @@ impl Default for State {
             repos: Vec::new(),
             reviewers: Vec::new(),
             reviewer_checks: HashMap::new(),
+            checking_reviewers: false,
             refreshing: false,
             updated: String::new(),
             warning: String::new(),

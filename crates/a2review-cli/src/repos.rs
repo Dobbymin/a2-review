@@ -106,11 +106,11 @@ fn context_label(mode: ContextMode) -> &'static str {
     }
 }
 
-fn repo_label(repo: &RepoConfig) -> String {
+fn repo_label(repo: &RepoConfig, state: &str) -> String {
     let mut label = format!(
         "{} [{}] {}",
         repo.repo,
-        repo_state(repo),
+        state,
         context_label(repo.context_mode)
     );
     if let Some(path) = &repo.local_path {
@@ -125,7 +125,7 @@ fn show_repos(repos: &[RepoConfig]) {
         println!("No repositories connected. Run `a2review repo add` to get started.");
     } else {
         for repo in repos {
-            println!("{}", repo_label(repo));
+            println!("{}", repo_label(repo, repo_state(repo)));
         }
     }
 }
@@ -375,7 +375,13 @@ fn edit_context(path: &Path, repo: &RepoConfig) -> Result<(), String> {
 pub(crate) fn manage(path: &Path) -> Result<(), String> {
     let cfg = Config::load_optional(path).map_err(|e| e.to_string())?;
     let repos = cfg.as_ref().map_or(&[][..], |cfg| cfg.repos.as_slice());
-    show_repos(repos);
+    let labels: Vec<_> = repos
+        .iter()
+        .map(|r| repo_label(r, if r.enabled { "켜짐" } else { "꺼짐" }))
+        .collect();
+    for label in &labels {
+        println!("{label}");
+    }
     let Some(action) = choose(
         "연결된 저장소 관리",
         &[
@@ -402,7 +408,6 @@ pub(crate) fn manage(path: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let labels: Vec<_> = repos.iter().map(repo_label).collect();
     let Some(index) = choose("저장소 선택", &labels)? else {
         return Ok(());
     };

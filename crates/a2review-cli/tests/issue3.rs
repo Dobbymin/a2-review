@@ -586,7 +586,7 @@ fn repository_dialog_changes_context_toggles_and_removes() {
     let mut terminal = open();
     terminal.wait_for("리뷰 방식 바꾸기");
     terminal.send(b"\x1b[B\x1b[B\x1b[B\r");
-    terminal.wait_for("fixture-user/menu [enabled] diff-only");
+    terminal.wait_for("fixture-user/menu [켜짐] diff-only");
     terminal.send(b"\r");
     terminal.wait_for("worktree-readonly");
     terminal.send(b"\x1b[B\r");
@@ -603,7 +603,7 @@ fn repository_dialog_changes_context_toggles_and_removes() {
     let mut terminal = open();
     terminal.wait_for("리뷰 방식 바꾸기");
     terminal.send(b"\x1b[B\x1b[B\r");
-    terminal.wait_for("fixture-user/menu [enabled] worktree-readonly");
+    terminal.wait_for("fixture-user/menu [켜짐] worktree-readonly");
     terminal.send(b"\r");
     assert!(terminal.wait_exit().success());
     let cfg = a2review_core::config::Config::load(&f.config()).unwrap();
@@ -612,7 +612,7 @@ fn repository_dialog_changes_context_toggles_and_removes() {
     let mut terminal = open();
     terminal.wait_for("저장소 삭제");
     terminal.send(b"\x1b[B\r");
-    terminal.wait_for("fixture-user/menu [disabled] worktree-readonly");
+    terminal.wait_for("fixture-user/menu [꺼짐] worktree-readonly");
     terminal.send(b"\r");
     terminal.wait_for("fixture-user/menu를 A2Review에서 삭제할까요?");
     terminal.send(b"y\r");

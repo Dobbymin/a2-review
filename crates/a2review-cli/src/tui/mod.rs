@@ -561,6 +561,7 @@ impl<'a> Dashboard<'a> {
             Ok(pending) => self.checking = Some(pending),
             Err(e) => self.message(&e),
         }
+        self.state.checking_reviewers = self.checking.is_some();
     }
 
     fn poll_reviewers(&mut self) -> bool {
@@ -568,6 +569,7 @@ impl<'a> Dashboard<'a> {
             return false;
         };
         self.checking = None;
+        self.state.checking_reviewers = false;
         type Checks = Vec<(String, CheckSeverity, String)>;
         match done.and_then(|value| serde_json::from_value::<Checks>(value).map_err(err)) {
             Ok(checks) => {

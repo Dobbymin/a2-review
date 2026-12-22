@@ -336,7 +336,8 @@ fn reviewer_status(state: &State, reviewer: &Reviewer) -> (&'static str, &'stati
         Some((CheckSeverity::Ok, _)) => ("●", "준비됨"),
         Some((CheckSeverity::Warn, _)) => ("!", "건너뜀"),
         Some((CheckSeverity::Fail, _)) => ("!", "실행 불가"),
-        None => ("·", "확인 중"),
+        None if state.checking_reviewers => ("·", "확인 중"),
+        None => ("·", "미확인"),
     }
 }
 
@@ -375,7 +376,8 @@ fn menu_help(state: &State) -> Vec<String> {
                 "읽기 전용 격리를 확인하지 못해 리뷰에서 건너뜁니다. a2review doctor --smoke로 확인하세요."
             }
             Some(CheckSeverity::Fail) => "CLI를 실행하지 못했습니다. 설치 상태와 경로를 확인하세요.",
-            None => "CLI를 실행할 수 있는지 확인하는 중입니다.",
+            None if state.checking_reviewers => "CLI를 실행할 수 있는지 확인하는 중입니다.",
+            None => "CLI를 실행할 수 있는지 확인하지 못했습니다. r을 눌러 다시 확인하세요.",
         }
         .into(),
     ];
@@ -1200,7 +1202,7 @@ mod tests {
             "GitHub 계정  @fixture",
             "● 준비됨 ready (m)",
             "› ! 실행 불가 broken (m)",
-            "· 확인 중 new (m)",
+            "· 미확인 new (m)",
             "○ 꺼짐 off (m)",
             "no such file",
         ] {

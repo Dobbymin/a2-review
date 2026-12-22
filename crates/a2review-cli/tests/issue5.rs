@@ -213,7 +213,7 @@ impl Fixture {
         self.stub(
             "model",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' $$ > '{home}/model-pid'\n\
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo model-1.2; exit; fi\nprintf '%s\\n' $$ > '{home}/model-pid'\n\
                  while [ -e '{home}/hold' ]; do /bin/sleep 0.05; done\n\
                  printf '%s\\n' '{{\"verdict\":\"PASS\",\"findings\":[],\"checked_risks\":[\"fixture\"]}}'\n"
             ),
@@ -512,6 +512,11 @@ fn a_waiting_pr_is_previewed_and_reviewed_only_after_the_question() {
     let f = Fixture::new();
     f.waiting_pr();
     let mut terminal = Terminal::start(f.command(), 80, 24);
+    terminal.wait_for("menu#7");
+    // The settings show whether the reviewer can run.
+    terminal.send(b",");
+    terminal.wait_for("준비됨");
+    terminal.send(b",");
     terminal.wait_for("menu#7");
     // Cancel: nothing runs.
     terminal.send(b"\r");
