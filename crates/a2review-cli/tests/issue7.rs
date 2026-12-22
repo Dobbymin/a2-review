@@ -678,7 +678,8 @@ fn auth_quota_and_stale_head_do_not_consume_review_rounds() {
     for status in ["auth_required", "quota_exceeded", "stale_head"] {
         let f = Fixture::new();
         f.config("gemini", "max_review_rounds = 0", "");
-        assert_eq!(f.review()["status"], "passed");
+        let first = f.review();
+        assert_eq!(first["status"], "passed", "{first}");
         change_cached_record(&f, status, "2026-02-01T12:00:00Z");
         let new_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         f.pr(new_head, Some(false), None, &[]);
