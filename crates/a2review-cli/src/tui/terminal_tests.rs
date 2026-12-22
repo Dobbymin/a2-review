@@ -154,7 +154,7 @@ fn panic_restores_terminal_without_screen_drop() {
 
 #[test]
 fn updater_failure_leaves_diagnostic_visible_and_identifies_only_rejected_binary() {
-    use super::{Capture, Dashboard, State};
+    use super::{Capture, Dashboard};
     use std::path::Path;
 
     let mut command = Command::new("/bin/sh");
@@ -162,17 +162,8 @@ fn updater_failure_leaves_diagnostic_visible_and_identifies_only_rejected_binary
         "-c",
         "printf 'A2REVIEW_REJECTED_UPDATE=42:7\nrollback could not be completed\n' >&2; exit 1",
     ]);
-    let mut app = Dashboard {
-        path: Path::new("unused"),
-        state: State::default(),
-        capture: None,
-        updater: Some(Capture::spawn(command, None).unwrap()),
-        rejected_update: None,
-        capture_kind: None,
-        deferred_capture: None,
-        pending: None,
-        onboard: false,
-    };
+    let mut app = Dashboard::new(Path::new("unused"));
+    app.updater = Some(Capture::spawn(command, None).unwrap());
     let deadline = Instant::now() + Duration::from_secs(3);
     while app.updater.is_some() {
         app.poll_update();

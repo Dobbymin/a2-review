@@ -1,6 +1,7 @@
 //! Full-screen UI; the old line menu and all explicit subcommands stay independent.
 mod foreground;
 mod probe;
+mod prs;
 pub(crate) use probe::Probe;
 use probe::{After, Pending};
 mod state;
@@ -17,10 +18,10 @@ use a2review_core::{
     daemon::{daemon_is_active, daemon_status, install_daemon, uninstall_daemon},
     engine::read_heartbeat,
     events::{EventFilter, read_events},
-    github::AuthStatus,
+    github::{AuthStatus, GhClient},
     store::StateStore,
 };
-use chrono::Local;
+use chrono::{Local, Utc};
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
@@ -28,14 +29,17 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
-use state::{Action, ActiveTab, State};
+use state::{Action, MENU, State, View};
 use std::{
     io::{self, IsTerminal, Stdout},
     panic,
     path::Path,
     process::{Command, ExitCode},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) fn interactive() -> bool {
@@ -154,6 +158,11 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// How often the PR list is read from GitHub while the dashboard is open.
+const PR_REFRESH: Duration = Duration::from_secs(60);
+/// Events kept for the log view and the selected PR's history.
+const EVENTS: usize = 2000;
+
 struct Dashboard<'a> {
     path: &'a Path,
     state: State,
@@ -164,9 +173,34 @@ struct Dashboard<'a> {
     deferred_capture: Option<CaptureKind>,
     pending: Option<Pending>,
     onboard: bool,
+    board: prs::Board,
+    refresh: Option<prs::Refresh>,
+    refresh_due: Instant,
+    /// Failures of browsers opened with `o`.
+    opened: Option<mpsc::Receiver<String>>,
+    /// Last review-state error, so the 2 s reload reports it once.
+    store_error: String,
 }
 
-impl Dashboard<'_> {
+impl<'a> Dashboard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            state: State::default(),
+            capture: None,
+            updater: None,
+            rejected_update: None,
+            capture_kind: None,
+            deferred_capture: None,
+            pending: None,
+            onboard: false,
+            board: prs::Board::default(),
+            refresh: None,
+            refresh_due: Instant::now(),
+            opened: None,
+            store_error: String::new(),
+        }
+    }
     fn message(&mut self, msg: &str) {
         self.state.status = state::clean(msg);
         self.state.push_line(msg);
@@ -195,77 +229,160 @@ impl Dashboard<'_> {
             .map(|r| (r.repo.clone(), r.enabled))
             .collect();
     }
-    fn reload_heartbeat_and_logs(&mut self) {
-        let Ok(Some(cfg)) = Config::load_optional(self.path) else {
+    /// Local files only: review state, events and the last poll time.
+    fn reload(&mut self) {
+        let Ok(cfg) = Config::load_optional(self.path) else {
+            return;
+        };
+        self.repos(cfg.as_ref());
+        let Some(cfg) = cfg else {
+            self.state.set_cards(Vec::new());
             return;
         };
         if let Some(hb) = read_heartbeat(&cfg.state_dir) {
             let ts = hb.updated_at.with_timezone(&Local).format("%H:%M");
-            self.state.heartbeat = format!("마지막 점검 {ts} · 열린 PR {}", hb.open_prs);
+            self.state.heartbeat = format!("마지막 점검 {ts}");
         }
-        if let Ok(entries) = read_events(
+        if let Ok(events) = read_events(
             &cfg.state_dir,
             &EventFilter {
-                errors_only: self.state.logs_errors_only,
-                repo: None,
-                pr_number: None,
-                limit: 100,
+                limit: EVENTS,
+                ..EventFilter::default()
             },
         ) {
-            let mut lines = Vec::new();
-            for e in entries {
-                let ts = e.timestamp.with_timezone(&Local).format("%m-%d %H:%M:%S");
-                let target = match (e.repo.as_deref(), e.pr_number) {
-                    (Some(r), Some(n)) => format!(" {r}#{n}"),
-                    (Some(r), None) => format!(" {r}"),
-                    _ => String::new(),
-                };
-                let reason = e
-                    .reason_code
-                    .as_deref()
-                    .map(|c| format!(" [{c}]"))
-                    .unwrap_or_default();
-                lines.push(state::clean(&format!(
-                    "[{ts}] {:?}{reason}{target} — {}",
-                    e.kind, e.message
-                )));
-                if let Some(diag) = e.diagnostic {
-                    lines.push(state::clean(&format!("    diag: {diag}")));
+            self.state.events = events;
+        }
+        match StateStore::load(&cfg.state_dir) {
+            Ok(store) => {
+                self.store_error.clear();
+                let cards = self.board.cards(&cfg, &store.data, Utc::now());
+                self.state.set_cards(cards);
+            }
+            Err(e) => {
+                let error = format!("리뷰 기록을 읽지 못했습니다: {e}");
+                if self.store_error != error {
+                    self.message(&error);
+                    self.store_error = error;
                 }
             }
-            self.state.log_entries = lines;
+        }
+        let enabled = |repo: &String| cfg.repos.iter().any(|r| r.enabled && r.repo == *repo);
+        let failed = self.board.errors.keys().filter(|r| enabled(r)).count();
+        self.state.refresh_failed = failed > 0;
+        self.state.warning = if failed > 0 {
+            format!("저장소 {failed}개 조회 실패 (l 기록)")
+        } else if self.board.truncated.iter().any(enabled) {
+            format!(
+                "저장소당 최근 {}개까지 표시",
+                a2review_core::github::OPEN_PR_LIMIT
+            )
+        } else {
+            String::new()
+        };
+        self.state.updated = self
+            .board
+            .updated
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_default();
+    }
+
+    fn poll_refresh(&mut self) -> bool {
+        if self.refresh.is_none() && Instant::now() >= self.refresh_due {
+            self.refresh_due = Instant::now() + PR_REFRESH;
+            if !self.state.repos.iter().any(|(_, enabled)| *enabled) {
+                return false;
+            }
+            match prs::Refresh::start(self.path) {
+                Ok(refresh) => self.refresh = Some(refresh),
+                Err(e) => self.message(&e),
+            }
+            self.state.refreshing = self.refresh.is_some();
+            return true;
+        }
+        let Some(refresh) = &mut self.refresh else {
+            return false;
+        };
+        let errors = self.board.errors.clone();
+        let Some(result) = refresh.poll(&mut self.board) else {
+            return false;
+        };
+        self.refresh = None;
+        self.state.refreshing = false;
+        for (repo, error) in &self.board.errors {
+            if errors.get(repo) != Some(error) {
+                self.state.push_line(&format!("{repo}: {error}"));
+            }
+        }
+        if let Err(e) = result {
+            self.message(&e);
+        }
+        self.reload();
+        true
+    }
+
+    /// Restart a refresh already in flight: it may have read the old config.
+    fn refresh_now(&mut self) {
+        self.refresh = None;
+        self.refresh_due = Instant::now();
+    }
+
+    fn open_pr(&mut self) -> Result<(), String> {
+        let Some(card) = self.state.selected() else {
+            return Ok(());
+        };
+        let (repo, number) = (card.row.repo.clone(), card.row.number);
+        let bin = Config::load_optional(self.path)
+            .map_err(err)?
+            .map_or_else(|| "gh".into(), |c| c.gh_bin);
+        let (send, receive) = mpsc::channel();
+        // Some browsers keep the helper alive, so never wait for it here.
+        std::thread::spawn(move || {
+            if let Err(e) = GhClient::new(bin).open_pr(&repo, number) {
+                let _ = send.send(format!("GitHub를 열지 못했습니다: {e}"));
+            }
+        });
+        self.opened = Some(receive);
+        Ok(())
+    }
+
+    fn poll_opened(&mut self) -> bool {
+        match self.opened.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(error)) => {
+                self.message(&error);
+                true
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.opened = None;
+                false
+            }
+            _ => false,
         }
     }
 
-    fn refresh(&mut self, history: bool) -> Result<(), String> {
-        let cfg = Config::load_optional(self.path).map_err(err)?;
-        self.repos(cfg.as_ref());
-        self.reload_heartbeat_and_logs();
+    /// A menu job is starting or running; the account summary does not count.
+    fn busy(&self) -> bool {
+        self.capture.is_some()
+            || self.updater.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
+    }
+
+    fn show_output(&mut self) {
+        self.state.view = View::Board;
+        self.state.show_output = true;
+    }
+
+    fn refresh(&mut self, first: bool) -> Result<(), String> {
+        Config::load_optional(self.path).map_err(err)?;
+        self.reload();
+        self.refresh_now();
         self.pending = Some(Pending::start(
             self.path,
             Probe::Inspect,
-            After::Inspect(history),
+            After::Inspect(first),
         )?);
-        if history && let Some(cfg) = &cfg {
-            match StateStore::load(&cfg.state_dir) {
-                Ok(store) => {
-                    let mut recent: Vec<_> = store.data.records.values().collect();
-                    recent.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
-                    recent.truncate(50);
-                    for rec in recent.into_iter().rev() {
-                        self.state.push_line(&format!(
-                            "{}#{} [{:?}] {} · {}",
-                            rec.repo,
-                            rec.pr_number,
-                            rec.status,
-                            rec.reviewer_id,
-                            rec.updated_at.format("%Y-%m-%d %H:%M")
-                        ));
-                    }
-                }
-                Err(e) => self.message(&format!("리뷰 이력: {e}")),
-            }
-        }
         Ok(())
     }
 
@@ -327,6 +444,7 @@ impl Dashboard<'_> {
             done => {
                 self.capture = None;
                 self.capture_kind = None;
+                self.refresh_now();
                 let status = match done {
                     Ok(_) => "스트림이 종료되었습니다.".into(),
                     Err(error) => error,
@@ -343,10 +461,10 @@ impl Dashboard<'_> {
         changed
     }
     fn toggle(&mut self) -> Result<(), String> {
-        if let Some((slug, enabled)) = self.state.repos.get(self.state.repo_index) {
+        if let Some((slug, enabled)) = self.state.repos.get(self.state.menu_index - MENU.len()) {
             set_repo_enabled(self.path, slug, !enabled).map_err(err)?;
-            let cfg = Config::load_optional(self.path).map_err(err)?;
-            self.repos(cfg.as_ref());
+            self.reload();
+            self.refresh_now();
         }
         Ok(())
     }
@@ -384,6 +502,9 @@ impl Dashboard<'_> {
         changed
     }
     fn menu(&mut self, screen: &mut Screen) -> Result<(), String> {
+        if self.state.menu_index >= MENU.len() {
+            return self.toggle();
+        }
         if self.updater.is_some() {
             return Err("업데이트가 끝난 뒤 다시 시도하세요.".into());
         }
@@ -394,14 +515,14 @@ impl Dashboard<'_> {
                 .as_ref()
                 .is_some_and(|p| !matches!(p.after, After::Inspect(_)))
         {
-            return Err("실행 중입니다. 다른 작업을 시작하려면 Esc로 먼저 중단하세요.".into());
+            return Err("실행 중입니다. 다른 작업을 시작하려면 x로 먼저 중단하세요.".into());
         }
         // Explicit actions supersede the read-only background summary.
         self.pending = None;
         self.onboard = false;
         if i == state::MENU_UPDATE {
             self.updater = Some(Capture::start_update(self.path)?);
-            self.state.tab = ActiveTab::Stream;
+            self.show_output();
             self.message("업데이트를 확인합니다.");
             return Ok(());
         }
@@ -425,8 +546,8 @@ impl Dashboard<'_> {
             _ => return Ok(()),
         };
         self.pending = Some(Pending::start(self.path, probe, after)?);
-        self.state.tab = ActiveTab::Stream;
-        self.message(state::MENU[i]);
+        self.show_output();
+        self.message(MENU[i]);
         Ok(())
     }
 }
@@ -436,17 +557,7 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     let _signals = ShutdownSignals::install_tui().map_err(err)?;
     install_panic_hook();
     let mut screen = Screen(None);
-    let mut app = Dashboard {
-        path,
-        state: State::default(),
-        capture: None,
-        updater: None,
-        rejected_update: None,
-        capture_kind: None,
-        deferred_capture: None,
-        pending: None,
-        onboard: false,
-    };
+    let mut app = Dashboard::new(path);
     let binary = crate::update_runtime::RunningBinary::capture();
     let color = std::env::var_os("NO_COLOR").is_none();
     app.refresh(true)?;
@@ -463,11 +574,11 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         if let Err(e) = app.start_capture(kind, &binary) {
             app.message(&e);
         } else {
-            app.state.tab = ActiveTab::Stream;
+            app.show_output();
         }
     }
     let mut draw = true;
-    let mut last_hb_poll = std::time::Instant::now();
+    let mut last_reload = Instant::now();
     let mut resume_after_update = None;
     while !shutdown_requested() {
         draw |= app.poll_probe(&binary);
@@ -503,11 +614,14 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
         // Managed watch exits at its safe boundary. Keep polling events and
         // rendering while it drains; never wait synchronously inside the UI.
         draw |= app.poll();
-        if last_hb_poll.elapsed() >= Duration::from_secs(2) {
-            app.reload_heartbeat_and_logs();
-            last_hb_poll = std::time::Instant::now();
+        draw |= app.poll_refresh();
+        draw |= app.poll_opened();
+        if last_reload.elapsed() >= Duration::from_secs(2) {
+            app.reload();
+            last_reload = Instant::now();
             draw = true;
         }
+        app.state.running = app.busy();
         if draw {
             let terminal = screen.0.as_mut().ok_or("대시보드 복구 실패")?;
             terminal
@@ -554,9 +668,11 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
                 app.capture_kind = None;
                 app.deferred_capture = None;
                 resume_after_update = None;
-                let running = app.capture.take().is_some();
-                if app.pending.take().is_some() || running {
+                if app.busy() {
+                    app.capture = None;
+                    app.pending = None;
                     app.message("스트림을 중단했습니다.");
+                    app.refresh_now();
                 }
             }
             Action::ToggleMouse if app.state.mouse => {
@@ -564,19 +680,21 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
             }
             Action::ToggleMouse => execute!(io::stdout(), DisableMouseCapture).map_err(err)?,
             Action::Activate => {
-                let result = match app.state.tab {
-                    ActiveTab::Repos => app.toggle(),
-                    ActiveTab::Menu => app.menu(&mut screen),
-                    ActiveTab::Stream | ActiveTab::Logs => Ok(()),
-                };
+                let result = app.menu(&mut screen);
                 if let Err(e) = result {
                     app.message(&e);
                 }
             }
-            Action::ReloadLogs => {
-                app.reload_heartbeat_and_logs();
+            Action::Refresh => {
+                app.reload();
+                app.refresh_now();
             }
-            _ => {}
+            Action::OpenPr => {
+                if let Err(e) = app.open_pr() {
+                    app.message(&e);
+                }
+            }
+            Action::None => {}
         }
     }
     // On a terminal shutdown, give the updater a brief opportunity to finish
@@ -584,8 +702,8 @@ pub(crate) fn run(path: &Path) -> Result<ExitCode, String> {
     // A longer update may complete independently of this dashboard.
     screen.leave().map_err(err)?;
     if shutdown_requested() && app.updater.is_some() {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while app.updater.is_some() && std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.updater.is_some() && Instant::now() < deadline {
             app.poll_update();
             app.poll();
             std::thread::sleep(Duration::from_millis(20));

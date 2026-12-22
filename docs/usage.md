@@ -31,30 +31,42 @@ Running `a2review` in an interactive terminal launches the fullscreen dashboard:
 - Saving creates `~/.config/a2review/config.toml`; cancelling repository selection does not create this config.
 - Newly added repositories default to **`diff-only`** context. Connecting a repository does not start a reviewer immediately, but an **already running daemon** will pick up its PRs on the next poll. Before enabling private repositories, verify which reviewer CLIs are enabled and preview with **Dry-run Check**.
 
-### Dashboard Navigation
+### PR board
+
+The first screen groups the open PRs of your enabled repositories by state. The reason and recent history of the selected PR appear on the right. Dashboard text is in Korean.
+
+| Group | PRs |
+| --- | --- |
+| **! 조치 필요** (needs action) | Changes requested, failed review or check, needs a human, implementation model not declared, and similar |
+| **~ 진행 중** (running) | Being reviewed now |
+| **· 대기** (waiting) | Current commit not reviewed yet |
+| **✓ 완료** (done) | Current commit passed a cross-model review |
+| **- 제외** (excluded) | Drafts, docs-only PRs, and fork PRs blocked by configuration |
 
 | Key / Input | Action |
 | --- | --- |
-| `←` / `→` (or `Tab` / `Shift-Tab`, `1`–`4`) | Switch views: **Repos**, **Stream**, **Menu**, **Logs** |
-| `↑` / `↓` | Move the selection in **Repos** / **Menu**; scroll one line in **Stream** / **Logs** |
-| `PgUp` / `PgDn` | Move one page |
-| `Home` / `End` | Jump to the first / last item; in **Stream**, `End` follows new lines again |
-| `Enter` / `Space` | Toggle the selected repository in **Repos**; run the selected action in **Menu** |
-| `Esc` / `s` | Stop the running foreground stream |
-| `e` / `r` | In **Logs**: switch between errors only and all events / reload |
+| `↑` / `↓` | Move between PRs; scroll one line in the detail and log views |
+| `PgUp` / `PgDn`, `Home` / `End` | Move one page; jump to the start / end |
+| `Enter` / `→` | Open the selected PR's detail |
+| `←` / `Esc` | Back to the list |
+| `o` | Open the selected PR on GitHub |
+| `r` | Refresh the PR list |
+| `l` | Full log; `e` switches between all events, errors only and job output |
+| `,` | **실행·설정** (run and settings): actions and repository switches; `Enter` runs or toggles |
+| `x` / `Ctrl+C` | Stop the job started from the dashboard |
 | `?` | Show all keys (any key closes it) |
 | `m` | Release mouse capture for terminal text selection |
 | `q` | Quit and restore terminal |
 
-`j` / `k`, `g` / `G` and `Ctrl-d` / `Ctrl-u` still work as aliases.
+`j` / `k`, `g` / `G` and `Ctrl-d` / `Ctrl-u` also work.
 
-- The layout follows the terminal size, also while resizing. From 80 columns the list and the stream sit side by side; below that only the focused view is shown. Long stream and log lines wrap instead of being cut. The large banner appears only in tall windows (32 rows or more).
-- The two lines under the banner are the view switcher and a short status: GitHub account, daemon on/off, last poll time and open PR count.
-- Switching tabs does not stop an active stream (keeps the latest 1,000 lines in memory).
+- The PR list is read from GitHub when the dashboard opens, when a job started here ends, and every 60 seconds, up to 30 PRs per repository. A repository that cannot be read keeps its previous rows, with a notice below the list.
+- From 80 columns the list and the detail sit side by side; below that one is shown at a time.
+- Output of a running job appears in the lower part of the screen; `l` shows its latest 1,000 lines.
 - Use `a2review --plain` for the line-oriented menu (also used automatically for redirected streams, CI, and `TERM=dumb`).
 - `NO_COLOR=1` keeps the dashboard while disabling color and emphasis.
 - `a2review --json` is shorthand for `a2review status --json`.
-- **Interrupt behavior (macOS/Linux):** `Ctrl+C` stops foreground work or detaches from a background log stream. **Detaching does not stop the installed daemon.** Use **Daemon Stop** or `a2review daemon uninstall` to stop and unregister it.
+- **Interrupt behavior (macOS/Linux):** `Ctrl+C` stops foreground work or detaches from a background log stream. **Detaching does not stop the installed daemon.** Use **Daemon Stop** on the `,` screen or `a2review daemon uninstall` to stop and unregister it.
 
 ## 3. Authentication & Repository Management
 
