@@ -83,5 +83,6 @@ Cargo로 설치했다면 위 명령을 한 번만 실행하세요. Cargo의 기�
 - [리뷰 정책, 개인정보, 참고 연구](docs/review-policy.ko.md)
 - [설정과 어댑터 예제](docs/configuration.ko.md)
 - [백그라운드 데몬 설치와 로그](docs/daemon.ko.md)
+- [Graphify로 로컬 코드 탐색하기](docs/graphify.ko.md)
 
 [MIT](LICENSE)

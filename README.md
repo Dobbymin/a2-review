@@ -83,5 +83,6 @@ Model IDs depend on your CLI and account. See [configuration](docs/configuration
 - [Review policy, privacy and research](docs/review-policy.md)
 - [Configuration and adapter examples](docs/configuration.md)
 - [Background daemon setup and logs](docs/daemon.md)
+- [Local code exploration with Graphify](docs/graphify.md)
 
 [MIT](LICENSE)
