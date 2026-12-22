@@ -1,3 +1,5 @@
+use a2review_core::events::{EventEntry, EventKind};
+use chrono::Local;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -7,51 +9,61 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use super::banner;
-use crate::tui::state::{ActiveTab, HitAreas, MENU, State, clean};
+use crate::tui::{
+    prs::{Card, Group},
+    state::{HitAreas, LogMode, MENU, State, View, clean},
+};
 
-/// Both panes side by side from this width; below it only the focused pane.
-pub(in crate::tui) const SPLIT_MIN_WIDTH: u16 = 80;
-/// The large banner only when it leaves the panes enough room.
-pub(in crate::tui) const BANNER_MIN_WIDTH: u16 = 72;
-pub(in crate::tui) const BANNER_MIN_HEIGHT: u16 = 32;
+/// List and detail side by side from this width; below it only the focused one.
+const SPLIT_MIN_WIDTH: u16 = 80;
+/// The job output goes under the board only when both stay readable.
+const OUTPUT_MIN_HEIGHT: u16 = 12;
+const LOG_EVENTS: usize = 200;
 
-const TAB_NAMES: [&str; 4] = ["Repos", "Stream", "Menu", "Logs"];
-const HINTS: [&str; 3] = [
-    "←/→ 화면  ↑/↓ 이동  Enter 실행  PgUp/PgDn 페이지  Home/End 처음·끝  Esc 중단  ? 도움말  q 종료",
-    "←/→ 화면  ↑/↓ 이동  Enter 실행  Esc 중단  ? 도움말  q 종료",
+const BOARD_HINTS: [&str; 4] = [
+    "↑/↓ 이동  Enter 상세  o GitHub  r 새로고침  l 기록  , 실행·설정  ? 도움말  q 종료",
+    "Enter 상세  o GitHub  l 기록  , 실행  ? 도움말  q 종료",
+    "Enter 상세  , 실행  ? 도움말  q 종료",
     "? 도움말  q 종료",
 ];
-const HELP: [(&str, &str); 13] = [
-    ("← / →", "화면 바꾸기 (Repos · Stream · Menu · Logs)"),
-    ("Tab / 1-4", "화면 바꾸기"),
-    ("↑ / ↓", "항목 이동, 스트림·로그는 한 줄 스크롤"),
-    ("PgUp / PgDn", "한 페이지 이동"),
-    ("Home / End", "처음 / 끝 (End는 최신 줄 따라가기)"),
-    ("Enter / Space", "Repos: 켜기·끄기  Menu: 실행"),
-    ("Esc / s", "실행 중인 작업 중단"),
-    ("e / r", "Logs: 오류만·전체 전환 / 새로고침"),
-    ("m", "마우스 켜기·끄기 (끄면 텍스트 복사 가능)"),
-    ("?", "이 도움말 열기·닫기"),
-    ("q", "종료"),
-    ("j / k, g / G", "↑ / ↓, Home / End와 같음"),
-    ("Ctrl-d / Ctrl-u", "반 페이지 이동"),
+const DETAIL_HINTS: [&str; 2] = [
+    "↑/↓ 스크롤  ← 목록  o GitHub  l 기록  ? 도움말  q 종료",
+    "← 목록  ? 도움말  q 종료",
 ];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::tui) struct Plan {
-    pub banner: bool,
-    pub split: bool,
-}
-
-impl Plan {
-    pub(in crate::tui) fn for_size(width: u16, height: u16) -> Self {
-        Self {
-            banner: width >= BANNER_MIN_WIDTH && height >= BANNER_MIN_HEIGHT,
-            split: width >= SPLIT_MIN_WIDTH,
-        }
-    }
-}
+const LOG_HINTS: [&str; 2] = [
+    "↑/↓ 스크롤  e 보기 전환  Esc 목록  ? 도움말  q 종료",
+    "Esc 목록  ? 도움말  q 종료",
+];
+const MENU_HINTS: [&str; 2] = [
+    "↑/↓ 이동  Enter 실행·전환  Esc 목록  ? 도움말  q 종료",
+    "Esc 목록  ? 도움말  q 종료",
+];
+const HELP: [(&str, &str); 14] = [
+    ("↑ / ↓, j / k", "PR 이동, 상세·기록은 한 줄 스크롤"),
+    ("PgUp / PgDn", "한 페이지 이동"),
+    ("Home / End", "처음 / 끝"),
+    ("Enter / →", "선택한 PR 상세"),
+    ("← / Esc", "목록으로 돌아가기"),
+    ("o", "선택한 PR을 GitHub에서 열기"),
+    ("r", "PR 목록 새로고침 (60초마다 자동)"),
+    ("l", "전체 기록 (e: 전체·오류만·실행 출력)"),
+    (",", "실행 메뉴와 저장소 켜기·끄기"),
+    ("x / Ctrl-c", "여기서 시작한 작업 중단"),
+    ("m", "마우스 켜기·끄기 (끄면 텍스트 복사 가능)"),
+    ("Ctrl-d / Ctrl-u", "반 페이지 이동"),
+    ("?", "이 도움말"),
+    ("q", "종료"),
+];
+const MENU_HELP: [&str; MENU.len()] = [
+    "대시보드를 여는 동안 활성 저장소를 계속 점검하고 리뷰합니다.",
+    "백그라운드 자동 리뷰를 켭니다. 이미 켜져 있으면 로그를 봅니다.",
+    "활성 저장소의 열린 PR을 한 번 점검하고 리뷰합니다.",
+    "모델 호출과 댓글 없이 어떤 리뷰를 할지 미리 봅니다.",
+    "백그라운드 자동 리뷰를 끄고 등록을 해제합니다.",
+    "저장소를 추가, 삭제하거나 리뷰 방식을 바꿉니다.",
+    "GitHub 계정에 로그인하거나 로그아웃합니다.",
+    "새 버전을 확인하고 설치합니다.",
+];
 
 struct Styles {
     color: bool,
@@ -65,19 +77,9 @@ impl Styles {
             Style::default()
         }
     }
-    fn highlight(&self) -> Style {
+    fn strong(&self, fg: Color) -> Style {
         if self.color {
-            self.fg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        }
-    }
-    fn active_tab(&self) -> Style {
-        if self.color {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            self.fg(fg).add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         }
@@ -92,146 +94,132 @@ impl Styles {
             Style::default()
         }
     }
+    fn group(&self, group: Group) -> Style {
+        match group {
+            Group::Attention => self.strong(Color::Red),
+            Group::Running => self.strong(Color::Yellow),
+            Group::Waiting => self.strong(Color::Cyan),
+            Group::Done => self.strong(Color::Green),
+            Group::Excluded => self.muted(),
+        }
+    }
 }
 
 pub(in crate::tui) fn render(frame: &mut Frame<'_>, state: &mut State, color: bool) {
     let area = frame.area();
-    let plan = Plan::for_size(area.width, area.height);
     let styles = Styles { color };
-    let [header, views, body, footer] = Layout::vertical([
-        Constraint::Length(if plan.banner { 8 } else { 0 }),
-        Constraint::Length(2),
+    let [header, body, message, footer] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(u16::from(!state.status.is_empty())),
         Constraint::Length(1),
     ])
     .areas(area);
-    if plan.banner {
-        frame.render_widget(
-            Paragraph::new(banner::WIDE)
-                .centered()
-                .style(styles.highlight())
-                .block(Block::bordered()),
-            header,
-        );
+    render_header(frame, state, &styles, header);
+    state.hits = HitAreas::default();
+
+    let split = body.width >= SPLIT_MIN_WIDTH;
+    if state.view == View::Logs {
+        render_logs(frame, state, &styles, body);
+    } else {
+        let (list, side) = if split {
+            let width = (body.width * 9 / 20).clamp(36, 60);
+            let [list, side] =
+                Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).areas(body);
+            (list, side)
+        } else if state.view == View::Detail {
+            (Rect::default(), body)
+        } else {
+            (body, Rect::default())
+        };
+        // The output shares the detail column, or the only column there is.
+        let output = state.show_output && state.view != View::Menu;
+        let share = |area: Rect| {
+            if output && area.height >= OUTPUT_MIN_HEIGHT {
+                let [top, bottom] =
+                    Layout::vertical([Constraint::Percentage(55), Constraint::Min(0)]).areas(area);
+                (top, bottom)
+            } else {
+                (area, Rect::default())
+            }
+        };
+        let (list, side, bottom) = if side.is_empty() {
+            let (list, bottom) = share(list);
+            (list, side, bottom)
+        } else {
+            let (side, bottom) = share(side);
+            (list, side, bottom)
+        };
+        render_list(frame, state, &styles, list);
+        if state.view == View::Menu {
+            render_menu_help(frame, state, &styles, side);
+        } else {
+            render_detail(frame, state, &styles, side);
+        }
+        render_output(frame, state, &styles, bottom);
     }
 
-    let tabs = render_views(frame, state, &styles, views, !plan.banner);
-
-    let (left, stream) = if plan.split {
-        let left_width = (body.width * 3 / 10).clamp(26, 40);
-        let [left, stream] =
-            Layout::horizontal([Constraint::Length(left_width), Constraint::Min(0)]).areas(body);
-        (left, stream)
-    } else if state.tab.scrolls() {
-        (Rect::default(), body)
-    } else {
-        (body, Rect::default())
-    };
-
-    let list_rows = render_list(frame, state, &styles, left);
-    state.hits = HitAreas {
-        tabs,
-        list: left,
-        list_rows,
-        stream,
-    };
-    render_text_pane(frame, state, &styles, stream);
-
+    let width = usize::from(area.width);
     frame.render_widget(
-        Paragraph::new(footer_text(&state.status, usize::from(footer.width))).style(styles.muted()),
+        Paragraph::new(truncate(&format!(" {}", clean(&state.status)), width))
+            .style(styles.strong(Color::Yellow)),
+        message,
+    );
+    let hints: &[&str] = match state.view {
+        View::Board => &BOARD_HINTS,
+        View::Detail => &DETAIL_HINTS,
+        View::Logs => &LOG_HINTS,
+        View::Menu => &MENU_HINTS,
+    };
+    frame.render_widget(
+        Paragraph::new(hint_text(hints, width)).style(styles.muted()),
         footer,
     );
-
     if state.show_help {
         render_help(frame, &styles, area);
     }
 }
 
-/// Two lines, no border: the view switcher, then a short status line.
-fn render_views(
-    frame: &mut Frame<'_>,
-    state: &State,
-    styles: &Styles,
-    area: Rect,
-    title: bool,
-) -> [Rect; 4] {
-    let mut tab_areas = [Rect::default(); 4];
-    if area.height == 0 {
-        return tab_areas;
-    }
-    let width = usize::from(area.width);
-    let numbered = width >= 44;
-    let labels: Vec<String> = TAB_NAMES
+/// The longest hint line that fits.
+fn hint_text(hints: &[&str], width: usize) -> String {
+    let last = hints.last().copied().unwrap_or_default();
+    let hint = hints
         .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            if numbered {
-                format!(" {} {name} ", i + 1)
-            } else {
-                format!(" {name} ")
-            }
-        })
-        .collect();
-    let tabs_width: usize = labels.iter().map(|l| text_width(l) + 1).sum();
-    let title_text = format!(" {} ", banner::TITLE);
-    let show_title = title && width >= tabs_width + text_width(&title_text) + 2;
-
-    let mut spans = Vec::new();
-    let mut x = area.x;
-    if show_title {
-        spans.push(Span::styled(title_text.clone(), styles.highlight()));
-        spans.push(Span::raw("│"));
-        x += (text_width(&title_text) + 1) as u16;
-    }
-    for (i, label) in labels.iter().enumerate() {
-        let active = ActiveTab::ALL[i] == state.tab;
-        let shown = if active && !styles.color {
-            format!("[{}]", label.trim())
-        } else {
-            label.clone()
-        };
-        let w = text_width(&shown) as u16;
-        let visible = w.min(area.right().saturating_sub(x));
-        tab_areas[i] = Rect::new(x, area.y, visible, 1);
-        spans.push(Span::styled(
-            shown,
-            if active {
-                styles.active_tab()
-            } else {
-                Style::default()
-            },
-        ));
-        spans.push(Span::raw(" "));
-        x = x.saturating_add(w + 1);
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-    if area.height > 1 {
-        frame.render_widget(
-            Paragraph::new(status_line(state, width)).style(styles.muted()),
-            Rect::new(area.x, area.y + 1, area.width, 1),
-        );
-    }
-    tab_areas
+        .copied()
+        .find(|hint| text_width(hint) < width)
+        .unwrap_or(last);
+    truncate(&format!(" {hint}"), width)
 }
 
-/// Only what tells the user whether reviews can run: account, daemon, last poll.
-pub(in crate::tui) fn status_line(state: &State, width: usize) -> String {
+fn render_header(frame: &mut Frame<'_>, state: &State, styles: &Styles, area: Rect) {
+    const TITLE: &str = " A2 REVIEW ";
+    let width = usize::from(area.width);
+    let title = truncate(TITLE, width);
+    let rest = status_line(state, width.saturating_sub(text_width(&title)));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(title, styles.strong(Color::Cyan)),
+            Span::raw(rest),
+        ])),
+        area,
+    );
+}
+
+/// Only what tells the user whether reviews can run: daemon, account, last poll.
+fn status_line(state: &State, width: usize) -> String {
     let account = clean(&state.account);
     let account = account
         .split_once(" (")
         .map_or(account.as_str(), |(head, _)| head);
     let mut parts = vec![
+        format!("자동 리뷰 {}", short_daemon(&state.daemon)),
         format!("GitHub {account}"),
-        format!("데몬 {}", short_daemon(&state.daemon)),
     ];
     if !state.heartbeat.is_empty() {
         parts.push(clean(&state.heartbeat));
     }
     // Drop the least important part first, then truncate.
-    while parts.len() > 2 && text_width(&format!(" {}", parts.join(" · "))) > width {
+    while parts.len() > 2 && text_width(&parts.join(" · ")) + 1 > width {
         parts.pop();
     }
     truncate(&format!(" {}", parts.join(" · ")), width)
@@ -241,13 +229,13 @@ pub(in crate::tui) fn short_daemon(raw: &str) -> String {
     let raw = clean(raw);
     let low = raw.to_lowercase();
     if low.starts_with("not loaded") || low.contains("/ inactive") || low.contains("/ failed") {
-        "꺼짐".into()
+        "○ 꺼짐".into()
     } else if low.starts_with("loaded") || low.contains("/ active") {
-        "켜짐".into()
+        "● 켜짐".into()
     } else if low.contains("not-found") {
         "설치 안 됨".into()
     } else if raw.starts_with("확인 실패") {
-        // The full error stays in the Logs view; one line has no room for it.
+        // One line has no room for the full error; `a2review doctor` shows it.
         "확인 실패".into()
     } else if low == "unsupported os" {
         "지원 안 됨".into()
@@ -256,122 +244,411 @@ pub(in crate::tui) fn short_daemon(raw: &str) -> String {
     }
 }
 
-fn render_list(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: Rect) -> Rect {
-    if area.is_empty() {
-        state.list_viewport = 0;
-        return Rect::default();
-    }
-    let menu = state.tab == ActiveTab::Menu;
-    let focused = !state.tab.scrolls();
-    let block = Block::bordered()
-        .title(if menu { " Menu " } else { " Repos " })
-        .border_style(styles.border(focused));
-    let rows = block.inner(area);
-    let available = usize::from(rows.height);
-    state.list_viewport = available;
-    let (selected, len) = state.list_selection();
-    *selected = (*selected).min(len.saturating_sub(1));
-    let selected = *selected;
-    let offset = state
-        .list_offset
-        .min(len.saturating_sub(available))
-        .min(selected)
-        .max((selected + 1).saturating_sub(available));
-    state.list_offset = offset;
-    let row_width = usize::from(rows.width);
-    let lines = if len == 0 {
-        vec![Line::raw(truncate(
-            "저장소 없음 · Menu에서 추가",
-            row_width,
-        ))]
-    } else {
-        (offset..len)
-            .take(available)
-            .map(|i| {
-                let prefix = if i == selected { "› " } else { "  " };
-                let text = if menu {
-                    MENU[i].to_owned()
+enum Row {
+    Title(String, Style),
+    Item(usize, Line<'static>),
+}
+
+fn board_rows(state: &State, styles: &Styles, width: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut group = None;
+    for (i, card) in state.cards.iter().enumerate() {
+        if group != Some(card.group) {
+            group = Some(card.group);
+            let count = state.cards.iter().filter(|c| c.group == card.group).count();
+            rows.push(Row::Title(
+                format!("{} {count}", card.group.title()),
+                styles.group(card.group),
+            ));
+        }
+        let selected = i == state.card_index;
+        let head = format!(
+            "{}{} {}#{} ",
+            if selected { "› " } else { "  " },
+            card.group.symbol(),
+            repo_name(state, card),
+            card.row.number
+        );
+        let line = truncate(&format!("{head}{}  {}", card.label, card.row.title), width);
+        rows.push(Row::Item(
+            i,
+            Line::styled(
+                line,
+                if selected {
+                    styles.strong(Color::Cyan)
                 } else {
-                    let (repo, enabled) = &state.repos[i];
-                    format!("{} {}", if *enabled { "●" } else { "○" }, clean(repo))
-                };
-                Line::from(Span::styled(
-                    truncate(&format!("{prefix}{text}"), row_width),
-                    if i == selected {
-                        styles.highlight()
-                    } else {
-                        Style::default()
-                    },
-                ))
-            })
-            .collect()
-    };
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+                    Style::default()
+                },
+            ),
+        ));
+    }
     rows
 }
 
-fn render_text_pane(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: Rect) {
+/// The owner only matters when two connected repositories share a name.
+fn repo_name(state: &State, card: &Card) -> String {
+    let name = |slug: &str| slug.rsplit('/').next().unwrap_or(slug).to_owned();
+    let own = name(&card.row.repo);
+    let shared = state
+        .repos
+        .iter()
+        .any(|(slug, _)| *slug != card.row.repo && name(slug).eq_ignore_ascii_case(&own));
+    clean(if shared { &card.row.repo } else { &own })
+}
+
+fn menu_rows(state: &State, styles: &Styles, width: usize) -> Vec<Row> {
+    let title = |text: &str| Row::Title(text.into(), styles.muted());
+    let mut rows = vec![title("실행")];
+    let repos = state.repos.iter().map(|(repo, enabled)| {
+        let (mark, word) = if *enabled {
+            ("●", "켜짐")
+        } else {
+            ("○", "꺼짐")
+        };
+        format!("{mark} {word} {}", clean(repo))
+    });
+    for (i, text) in MENU
+        .iter()
+        .map(|m| (*m).to_owned())
+        .chain(repos)
+        .enumerate()
+    {
+        if i == MENU.len() {
+            rows.push(title("저장소"));
+        }
+        let selected = i == state.menu_index;
+        let prefix = if selected { "› " } else { "  " };
+        rows.push(Row::Item(
+            i,
+            Line::styled(
+                truncate(&format!("{prefix}{text}"), width),
+                if selected {
+                    styles.strong(Color::Cyan)
+                } else {
+                    Style::default()
+                },
+            ),
+        ));
+    }
+    rows
+}
+
+fn empty_board(state: &State) -> &'static str {
+    if state.account.starts_with("미로그인") {
+        "GitHub 로그인이 필요합니다. , 를 누르고 GitHub 인증을 선택하세요."
+    } else if state.account.starts_with("미설치") {
+        "GitHub CLI(gh)가 필요합니다. https://cli.github.com 에서 설치하세요."
+    } else if state.repos.is_empty() {
+        "연결된 저장소가 없습니다. , 를 누르고 저장소 관리를 선택하세요."
+    } else if !state.repos.iter().any(|(_, enabled)| *enabled) {
+        "켜진 저장소가 없습니다. , 를 누르고 저장소를 켜세요."
+    } else if !state.updated.is_empty() {
+        "열린 PR이 없습니다."
+    } else if state.refreshing || !state.refresh_failed {
+        "PR을 불러오는 중입니다."
+    } else {
+        "PR을 불러오지 못했습니다. l 을 눌러 원인을 확인하세요."
+    }
+}
+
+fn render_list(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: Rect) {
     if area.is_empty() {
-        state.viewport = 0;
+        state.list_viewport = 0;
         return;
     }
-    let logs = state.tab == ActiveTab::Logs;
-    let focused = state.tab.scrolls();
+    let (selected, len) = state.list_selection();
+    *selected = (*selected).min(len.saturating_sub(1));
+    let selected = *selected;
+    let menu = state.view == View::Menu;
+    let title = if menu {
+        String::from(" 실행·설정 ")
+    } else {
+        let mut title = format!(" 열린 PR {} ", state.cards.len());
+        if state.refreshing {
+            title.push_str("· 갱신 중 ");
+        } else if !state.updated.is_empty() {
+            title.push_str(&format!("· {} 갱신 ", state.updated));
+        }
+        title
+    };
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let mut block = Block::bordered()
+        .title(truncate(&title, inner_width))
+        .border_style(styles.border(state.view != View::Detail));
+    if !menu && !state.warning.is_empty() {
+        block = block.title_bottom(Line::styled(
+            truncate(&format!(" ! {} ", state.warning), inner_width),
+            styles.strong(Color::Yellow),
+        ));
+    }
+    let inner = block.inner(area);
+    let height = usize::from(inner.height);
+    state.list_viewport = height;
+    let rows = if menu {
+        menu_rows(state, styles, inner_width)
+    } else {
+        board_rows(state, styles, inner_width)
+    };
+    if rows.is_empty() {
+        state.list_offset = 0;
+        let text = wrap(empty_board(state), inner_width);
+        frame.render_widget(
+            Paragraph::new(text.into_iter().map(Line::raw).collect::<Vec<_>>()).block(block),
+            area,
+        );
+        state.hits.list = area;
+        return;
+    }
+    let at = rows
+        .iter()
+        .position(|row| matches!(row, Row::Item(i, _) if *i == selected))
+        .unwrap_or(0);
+    // Keep a section title visible above its first item.
+    let first = match at.checked_sub(1).map(|i| &rows[i]) {
+        Some(Row::Title(..)) if height > 1 => at - 1,
+        _ => at,
+    };
+    state.list_offset = state
+        .list_offset
+        .min(rows.len().saturating_sub(height))
+        .min(first)
+        .max((at + 1).saturating_sub(height));
+    let mut items = Vec::new();
+    let mut lines = Vec::new();
+    for row in rows.into_iter().skip(state.list_offset).take(height) {
+        match row {
+            Row::Title(text, style) => {
+                items.push(None);
+                lines.push(Line::styled(truncate(&text, inner_width), style));
+            }
+            Row::Item(i, line) => {
+                items.push(Some(i));
+                lines.push(line);
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    state.hits.list = area;
+    state.hits.list_rows = inner;
+    state.hits.items = items;
+}
+
+fn render_menu_help(frame: &mut Frame<'_>, state: &State, styles: &Styles, area: Rect) {
+    let text = MENU_HELP
+        .get(state.menu_index)
+        .copied()
+        .unwrap_or("Enter로 이 저장소의 리뷰를 켜거나 끕니다. 끄면 PR 목록에서도 빠집니다.");
+    let width = usize::from(area.width.saturating_sub(2));
+    let lines: Vec<Line> = wrap(text, width).into_iter().map(Line::raw).collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(" 설명 ")
+                .border_style(styles.border(false)),
+        ),
+        area,
+    );
+}
+
+fn detail_lines(state: &State, styles: &Styles, width: usize) -> Vec<Line<'static>> {
+    let Some(card) = state.selected() else {
+        return Vec::new();
+    };
+    let row = &card.row;
+    let mut lines = Vec::new();
+    let mut add = |text: String, style: Style| {
+        lines.extend(
+            wrap(&clean(&text), width)
+                .into_iter()
+                .map(|l| Line::styled(l, style)),
+        );
+    };
+    let plain = Style::default();
+    let sha: String = row.head.chars().take(7).collect();
+    add(row.title.clone(), styles.strong(Color::Reset));
+    add(
+        format!("{}#{} · 커밋 {sha}", row.repo, row.number),
+        styles.muted(),
+    );
+    add(String::new(), plain);
+    add(
+        format!("{} {}", card.group.symbol(), card.label),
+        styles.group(card.group),
+    );
+    add(card.reason.clone(), plain);
+    add(String::new(), plain);
+    if !row.impl_label.is_empty() {
+        add(format!("구현  {}", row.impl_label), plain);
+    }
+    if let Some(r) = &card.record {
+        if !r.reviewer_id.is_empty() {
+            add(
+                format!("리뷰  {} ({})", r.reviewer_id, r.reviewer_model),
+                plain,
+            );
+        }
+        add(
+            format!(
+                "시각  {}",
+                r.updated_at.with_timezone(&Local).format("%m-%d %H:%M")
+            ),
+            plain,
+        );
+        if !r.message.is_empty() {
+            add(format!("내용  {}", r.message), plain);
+        }
+    }
+    let history: Vec<_> = state
+        .events
+        .iter()
+        .filter(|e| {
+            e.pr_number
+                .zip(e.repo.as_deref())
+                .is_some_and(|(n, repo)| card.is(repo, n))
+        })
+        .take(8)
+        .collect();
+    if !history.is_empty() {
+        add(String::new(), plain);
+        add("최근 기록".into(), styles.muted());
+        for event in history {
+            add(event_text(event, false), plain);
+        }
+    }
+    lines
+}
+
+fn render_detail(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let focused = state.view == View::Detail;
+    let mut block = Block::bordered()
+        .title(" 상세 ")
+        .border_style(styles.border(focused));
+    let inner = block.inner(area);
+    let lines = detail_lines(state, styles, usize::from(inner.width));
+    state.detail_rows = lines.len();
+    let height = usize::from(inner.height);
+    if focused {
+        state.viewport = height;
+        state.clamp_detail_scroll();
+    }
+    let offset = state.detail_scroll.min(lines.len().saturating_sub(height));
+    if offset + height < lines.len() {
+        block = block.title_bottom(" ↓ 더 있음 ");
+    }
+    let visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+    state.hits.detail = area;
+}
+
+/// The newest lines of the running job; the log view scrolls through all of them.
+fn render_output(frame: &mut Frame<'_>, state: &State, styles: &Styles, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let block = Block::bordered()
+        .title(if state.running {
+            " 진행 중 · x 중단 · l 전체 "
+        } else {
+            " 실행 결과 · Esc 닫기 · l 전체 "
+        })
+        .border_style(styles.border(false));
+    let inner = block.inner(area);
+    let height = usize::from(inner.height);
+    // Each line takes at least one row, so older lines cannot be visible.
+    let recent = state.lines.len().saturating_sub(height);
+    let rows: Vec<String> = state
+        .lines
+        .iter()
+        .skip(recent)
+        .flat_map(|line| wrap(line, usize::from(inner.width)))
+        .collect();
+    let skip = rows.len().saturating_sub(height);
+    let visible: Vec<Line> = rows.into_iter().skip(skip).map(Line::raw).collect();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+}
+
+fn event_text(event: &EventEntry, with_pr: bool) -> String {
+    let kind = match event.kind {
+        EventKind::ReviewStarted => "리뷰 시작",
+        EventKind::ReviewPosted => "결과 게시",
+        EventKind::ReviewFailed => "리뷰 실패",
+        EventKind::ReviewerFallback => "리뷰어 교체",
+        EventKind::ReviewSkipped => "건너뜀",
+        EventKind::NeedsHuman => "사람 확인",
+        EventKind::PollError => "점검 오류",
+        EventKind::LockBusy => "다른 리뷰 실행 중",
+    };
+    let target = match (event.repo.as_deref(), event.pr_number) {
+        (Some(repo), Some(n)) if with_pr => format!(" {repo}#{n}"),
+        (Some(repo), None) if with_pr => format!(" {repo}"),
+        _ => String::new(),
+    };
+    let detail = event
+        .diagnostic
+        .as_deref()
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    clean(&format!(
+        "{} {kind}{target} — {}{detail}",
+        event.timestamp.with_timezone(&Local).format("%m-%d %H:%M"),
+        event.message
+    ))
+}
+
+fn render_logs(frame: &mut Frame<'_>, state: &mut State, styles: &Styles, area: Rect) {
     let inner = Block::bordered().inner(area);
     let width = usize::from(inner.width);
     state.viewport = usize::from(inner.height);
-    state.wrap_width = width;
-    let source: Vec<&str> = if logs {
-        state.log_entries.iter().map(String::as_str).collect()
+    let output = state.log_mode == LogMode::Output;
+    let rows: Vec<String> = if output {
+        state.wrap_width = width;
+        state.lines.iter().flat_map(|l| wrap(l, width)).collect()
     } else {
-        state.lines.iter().map(String::as_str).collect()
-    };
-    let rows: Vec<String> = source.iter().flat_map(|line| wrap(line, width)).collect();
-    let (offset, at_end) = if logs {
-        state.log_rows = rows.len();
-        state.clamp_log_scroll();
-        (
-            state.log_scroll,
-            state.log_scroll + state.viewport >= rows.len(),
-        )
-    } else {
-        state.stream_rows = rows.len();
-        state.clamp_scroll();
-        (state.scroll, state.scroll + state.viewport >= rows.len())
-    };
-    let mut title = if logs {
-        let mode = if state.logs_errors_only {
-            "오류만"
-        } else {
-            "전체"
-        };
-        format!(" Event Logs · {mode} ")
-    } else {
-        String::from(" Review Stream ")
-    };
-    if !at_end {
-        title.push_str("· ↓ 더 있음 (End) ");
-    }
-    if focused && !styles.color {
-        title.push_str("* ");
-    }
-    let visible: Vec<Line> = if rows.is_empty() {
-        let empty = if logs {
-            "기록된 이벤트가 없습니다."
-        } else {
-            "대기 중 — 리뷰를 감지하면 진행 내역이 여기에 나옵니다."
-        };
-        wrap(empty, width).into_iter().map(Line::raw).collect()
-    } else {
-        rows.into_iter()
-            .skip(offset)
-            .take(state.viewport)
-            .map(Line::raw)
+        state
+            .events
+            .iter()
+            .filter(|e| state.log_mode == LogMode::All || e.is_error_or_missing_review())
+            .take(LOG_EVENTS)
+            .flat_map(|e| wrap(&event_text(e, true), width))
             .collect()
     };
-    let block = Block::bordered()
-        .title(truncate(&title, usize::from(area.width.saturating_sub(2))))
-        .border_style(styles.border(focused));
+    let offset = if output {
+        state.stream_rows = rows.len();
+        state.clamp_scroll();
+        state.scroll
+    } else {
+        state.log_rows = rows.len();
+        state.clamp_log_scroll();
+        state.log_scroll
+    };
+    let (name, empty) = match state.log_mode {
+        LogMode::All => ("전체 기록", "기록된 이벤트가 없습니다."),
+        LogMode::Errors => ("오류만", "기록된 오류가 없습니다."),
+        LogMode::Output => ("실행 출력", "여기서 시작한 작업이 없습니다."),
+    };
+    let mut block = Block::bordered()
+        .title(truncate(
+            &format!(" {name} · e 전환 "),
+            usize::from(area.width.saturating_sub(2)),
+        ))
+        .border_style(styles.border(true));
+    if offset + state.viewport < rows.len() {
+        block = block.title_bottom(" ↓ 더 있음 (End) ");
+    }
+    let rows = if rows.is_empty() {
+        wrap(empty, width)
+    } else {
+        rows
+    };
+    let visible: Vec<Line> = rows
+        .into_iter()
+        .skip(offset)
+        .take(state.viewport)
+        .map(Line::raw)
+        .collect();
     frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
@@ -409,25 +686,6 @@ fn render_help(frame: &mut Frame<'_>, styles: &Styles, area: Rect) {
         ),
         rect,
     );
-}
-
-fn footer_text(status: &str, width: usize) -> String {
-    let status = clean(status);
-    let fit = |remaining| {
-        HINTS
-            .iter()
-            .copied()
-            .find(|hint| text_width(hint) <= remaining)
-    };
-    if status.is_empty() {
-        return truncate(fit(width).unwrap_or(HINTS[2]), width);
-    }
-    const SEP: &str = "  ·  ";
-    let remaining = width.saturating_sub(text_width(&status) + text_width(SEP));
-    match fit(remaining) {
-        Some(hint) => format!("{status}{SEP}{hint}"),
-        None => truncate(&status, width),
-    }
 }
 
 fn text_width(text: &str) -> usize {
@@ -501,22 +759,32 @@ pub(in crate::tui) fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use crate::tui::state::Action;
+    use crate::tui::{prs::tests::card, state::Action};
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::{Terminal, backend::TestBackend};
 
+    /// Rows with the blank second cell of wide characters removed.
     fn draw(state: &mut State, w: u16, h: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal.draw(|frame| render(frame, state, true)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..h)
-            .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let symbol = buffer[(x, y)].symbol();
+                    row.push_str(symbol);
+                    x += (text_width(symbol) as u16).max(1);
+                }
+                row
+            })
             .collect()
     }
 
@@ -524,235 +792,234 @@ mod tests {
         state.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    #[test]
-    fn footer_prioritizes_status_and_keeps_shortcuts_when_they_fit() {
-        let status = "인증 상태를 확인할 수 없습니다.";
+    fn board() -> State {
         let mut state = State::default();
-        state.status = status.into();
-        let screen = draw(&mut state, 100, 30);
-        let footer = screen.last().unwrap().replace(' ', "");
-        assert!(footer.starts_with("인증상태"), "{footer}");
-        assert!(footer.contains("q종료"), "{footer}");
-        let cut = footer_text(status, 20);
-        assert!(cut.ends_with('…') && text_width(&cut) <= 20, "{cut}");
-        assert!(footer_text("", 200).starts_with("←/→ 화면"));
-        assert_eq!(footer_text("", 40), "? 도움말  q 종료");
-    }
-
-    #[test]
-    fn banner_only_when_there_is_room_and_no_color_has_no_styles() {
-        for (w, h, wide) in [
-            (100, 32, true),
-            (72, 32, true),
-            (71, 40, false),
-            (120, 31, false),
-            (1, 1, false),
-        ] {
-            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            let mut state = State::default();
-            terminal
-                .draw(|frame| render(frame, &mut state, false))
-                .unwrap();
-            let cells = &terminal.backend().buffer().content;
-            let screen: String = cells.iter().map(|c| c.symbol()).collect();
-            assert_eq!(screen.contains("█████"), wide, "{w}x{h}");
-            assert!(cells.iter().all(|cell| cell.fg == Color::Reset
-                && cell.bg == Color::Reset
-                && cell.modifier.is_empty()));
-        }
-    }
-
-    #[test]
-    fn views_take_two_lines_and_status_is_short() {
-        let mut state = State::default();
-        state.account = "@dobbymin".into();
+        state.account = "@fixture".into();
         state.daemon = "loaded (io.a2review.daemon)".into();
-        state.heartbeat = "마지막 점검 21:40 · 열린 PR 3".into();
-        let screen = draw(&mut state, 100, 24);
-        assert!(screen[0].contains("A2 REVIEW"), "{}", screen[0]);
-        assert!(screen[0].contains("1 Repos") && screen[0].contains("4 Logs"));
-        assert_eq!(
-            screen[1].replace(' ', ""),
-            "GitHub@dobbymin·데몬켜짐·마지막점검21:40·열린PR3"
-        );
-        assert!(!screen.iter().any(|l| l.contains("io.a2review.daemon")));
-        // The panes start right below the two view lines.
-        assert!(screen[2].starts_with('┌'), "{}", screen[2]);
-        // On a narrow terminal the least important part goes first.
-        assert_eq!(status_line(&state, 32), " GitHub @dobbymin · 데몬 켜짐");
-        assert_eq!(short_daemon("not loaded (io.a2review.daemon)"), "꺼짐");
-        assert_eq!(short_daemon("loaded / active (a2review.timer)"), "켜짐");
-        assert_eq!(short_daemon("loaded / inactive (a2review.timer)"), "꺼짐");
-        assert_eq!(
-            short_daemon("확인 실패: daemon error: systemctl show a2review.timer: Failed"),
-            "확인 실패"
-        );
+        state.heartbeat = "마지막 점검 21:40".into();
+        state.repos = vec![("demo/one".into(), true)];
+        state.updated = "21:41".into();
+        state.set_cards(vec![
+            card("demo/one", 7, Group::Attention),
+            card("demo/one", 5, Group::Waiting),
+            card("demo/one", 4, Group::Waiting),
+            card("demo/one", 3, Group::Done),
+        ]);
+        state
     }
 
     #[test]
-    fn long_stream_lines_wrap_instead_of_being_cut() {
-        let mut state = State::default();
-        state.tab = ActiveTab::Stream;
-        let long = "Reviewing Dobbymin/a2-review#21@930c713 via codex-cli (gpt-5-codex) — 리뷰 결과를 게시했습니다 END";
-        state.push_line(long);
-        for (w, h) in [(120, 30), (80, 24), (60, 20), (40, 12)] {
-            let screen = draw(&mut state, w, h);
-            let text: String = screen.iter().map(|l| l.replace(['│', ' '], "")).collect();
-            assert!(text.contains("END"), "{w}x{h}\n{}", screen.join("\n"));
-            assert!(text.contains("게시했습니다"), "{w}x{h}");
+    fn first_screen_shows_attention_reason_status_and_keys() {
+        for (w, h) in [(80, 24), (120, 40)] {
+            let mut state = board();
+            let rows = draw(&mut state, w, h);
+            let screen = rows.join("\n");
+            for text in [
+                "자동 리뷰 ● 켜짐",
+                "@fixture",
+                "조치 필요 1",
+                "› ! one#7 실패",
+                "대기 2",
+                "완료 1",
+                "리뷰 실행 실패.",
+                "demo/one#7",
+            ] {
+                assert!(screen.contains(text), "{w}x{h} {text}\n{screen}");
+            }
+            let footer = rows.last().unwrap();
+            for key in ["Enter 상세", "o GitHub", ", 실행", "? 도움말", "q 종료"] {
+                assert!(footer.contains(key), "{w}x{h} {footer}");
+            }
+            // A message gets its own line and leaves the keys in place.
+            state.status = "저장했습니다.".into();
+            let rows = draw(&mut state, w, h);
+            assert!(rows[usize::from(h) - 2].contains("저장했습니다."));
+            assert!(rows.last().unwrap().contains("q 종료"));
         }
-        assert_eq!(wrap("aaaa bbbb cccc", 9), vec!["aaaa bbbb", "cccc"]);
-        assert_eq!(wrap("가나다라", 4), vec!["가나", "다라"]);
-        assert!(wrap("x", 0).is_empty());
-        // Wide characters never push a row past the width.
-        for width in 21..40 {
-            let text = format!("é x {}", "나".repeat(19));
-            for row in wrap(&text, width) {
-                assert!(text_width(&row) <= width, "{width}: {row:?}");
+    }
+
+    #[test]
+    fn no_color_uses_no_styles_and_tiny_terminals_do_not_panic() {
+        let mut state = board();
+        state.show_output = true;
+        for view in [View::Board, View::Detail, View::Logs, View::Menu] {
+            state.view = view;
+            for (w, h) in [(1, 1), (10, 3), (20, 5), (60, 20), (100, 30)] {
+                for help in [false, true] {
+                    state.show_help = help;
+                    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    terminal
+                        .draw(|frame| render(frame, &mut state, false))
+                        .unwrap();
+                    assert!(terminal.backend().buffer().content.iter().all(|cell| {
+                        cell.fg == Color::Reset
+                            && cell.bg == Color::Reset
+                            && cell.modifier.is_empty()
+                    }));
+                }
             }
         }
     }
 
     #[test]
-    fn dropping_a_wrapped_old_line_keeps_the_view_in_place() {
+    fn selection_follows_the_pr_when_a_refresh_reorders_the_list() {
+        // Repositories arrive one by one; the most urgent PR leads until a key.
         let mut state = State::default();
-        state.tab = ActiveTab::Stream;
-        for i in 0..1000 {
-            state.push_line(&format!("{i:04} {}", "x".repeat(120)));
-        }
-        draw(&mut state, 100, 26);
-        let rows_per_line = state.stream_rows / 1000;
-        assert!(rows_per_line >= 2);
-        press(&mut state, KeyCode::PageUp);
-        let held = state.scroll;
-        state.push_line("new");
-        draw(&mut state, 100, 26);
-        assert_eq!(state.scroll, held - rows_per_line);
-    }
-
-    #[test]
-    fn narrow_terminal_shows_only_the_focused_pane() {
-        let mut state = State::default();
-        state.repos = vec![("demo/one".into(), true)];
-        state.push_line("stream line");
-        let screen = draw(&mut state, 60, 20).join("\n");
-        assert!(screen.contains("Repos") && screen.contains("demo/one"));
-        assert!(!screen.contains("stream line"));
-        press(&mut state, KeyCode::Right);
-        let screen = draw(&mut state, 60, 20).join("\n");
-        assert!(screen.contains("stream line"));
-        assert!(!screen.contains("demo/one"));
-        // Wide terminals show both.
-        let screen = draw(&mut state, 100, 20).join("\n");
-        assert!(screen.contains("stream line") && screen.contains("demo/one"));
-        // Tiny terminals still draw without panicking.
-        state.show_help = true;
-        for (w, h) in [(1, 1), (10, 3), (20, 4), (80, 5)] {
-            draw(&mut state, w, h);
-        }
-    }
-
-    #[test]
-    fn arrow_keys_reach_every_view_and_action() {
-        let mut state = State::default();
-        state.repos = (0..5).map(|i| (format!("demo/r{i}"), true)).collect();
-        draw(&mut state, 100, 30);
-        assert_eq!(state.tab, ActiveTab::Repos);
+        state.set_cards(vec![card("demo/one", 5, Group::Waiting)]);
+        state.set_cards(vec![
+            card("demo/one", 7, Group::Attention),
+            card("demo/one", 5, Group::Waiting),
+        ]);
+        assert_eq!(state.selected().unwrap().row.number, 7);
         press(&mut state, KeyCode::Down);
-        press(&mut state, KeyCode::Down);
-        assert_eq!(state.repo_index, 2);
-        assert_eq!(press(&mut state, KeyCode::Enter), Action::Activate);
-        press(&mut state, KeyCode::End);
-        assert_eq!(state.repo_index, 4);
-        press(&mut state, KeyCode::Home);
-        assert_eq!(state.repo_index, 0);
-        press(&mut state, KeyCode::Right);
-        assert_eq!(state.tab, ActiveTab::Stream);
+        assert_eq!(state.selected().unwrap().row.number, 5);
+        state.set_cards(vec![
+            card("demo/one", 9, Group::Attention),
+            card("demo/one", 7, Group::Attention),
+            card("demo/one", 5, Group::Done),
+        ]);
+        assert_eq!(state.selected().unwrap().row.number, 5);
+        // The PR was closed: stay in range.
+        state.set_cards(vec![card("demo/one", 9, Group::Attention)]);
+        assert_eq!(state.selected().unwrap().row.number, 9);
+        state.set_cards(Vec::new());
+        assert!(state.selected().is_none());
         assert_eq!(press(&mut state, KeyCode::Enter), Action::None);
-        press(&mut state, KeyCode::Right);
-        assert_eq!(state.tab, ActiveTab::Menu);
-        press(&mut state, KeyCode::Down);
-        assert_eq!(state.menu_index, 1);
-        assert_eq!(press(&mut state, KeyCode::Enter), Action::Activate);
-        assert_eq!(press(&mut state, KeyCode::Right), Action::ReloadLogs);
-        assert_eq!(state.tab, ActiveTab::Logs);
-        press(&mut state, KeyCode::Right);
-        assert_eq!(state.tab, ActiveTab::Repos);
-        press(&mut state, KeyCode::Left);
-        assert_eq!(state.tab, ActiveTab::Logs);
-        assert_eq!(press(&mut state, KeyCode::Esc), Action::Stop);
-        // Help is modal and lists the arrow keys.
-        press(&mut state, KeyCode::Char('?'));
-        let screen = draw(&mut state, 100, 30).join("\n").replace(' ', "");
-        assert!(screen.contains("키보드도움말") && screen.contains("PgUp/PgDn"));
-        press(&mut state, KeyCode::Right);
-        assert!(!state.show_help);
-        assert_eq!(state.tab, ActiveTab::Logs);
+        assert_eq!(state.view, View::Board);
     }
 
     #[test]
-    fn hit_areas_select_scrolled_rows_and_stream_scrollback_is_bounded() {
-        let mut state = State::default();
-        state.repos = (0..50).map(|i| (format!("demo/r{i}"), true)).collect();
-        for i in 0..1050 {
-            state.push_line(&format!("line {i}\x1b\u{009b}"));
-        }
-        draw(&mut state, 100, 26);
-        assert_eq!(state.lines.len(), 1000);
-        assert_eq!(state.lines[0], "line 50");
-        let viewport = usize::from(state.hits.stream.height - 2);
-        assert_eq!(state.viewport, viewport);
-        assert_eq!(state.scroll, 1000 - viewport);
-        let tail = state.scroll;
-        press(&mut state, KeyCode::Char('2'));
-        press(&mut state, KeyCode::Up);
-        assert_eq!(state.scroll, tail - 1);
-        press(&mut state, KeyCode::Char('k'));
-        assert_eq!(state.scroll, tail - 2);
-        press(&mut state, KeyCode::PageUp);
-        assert_eq!(state.scroll, tail - 2 - (viewport - 1));
-        let screen = draw(&mut state, 100, 26).join("\n").replace(' ', "");
-        assert!(screen.contains("더있음"), "{screen}");
-        // New lines do not move the view while the user reads older ones.
-        let held = state.scroll;
-        state.push_line("new");
-        draw(&mut state, 100, 26);
-        assert_eq!(state.scroll, held - 1);
-        press(&mut state, KeyCode::Home);
-        assert_eq!(state.scroll, 0);
+    fn narrow_terminal_opens_the_detail_with_the_arrow_key() {
+        let mut state = board();
+        let screen = draw(&mut state, 60, 20).join("\n");
+        assert!(screen.contains("one#7") && !screen.contains("리뷰 실행 실패."));
+        press(&mut state, KeyCode::Right);
+        let screen = draw(&mut state, 60, 20).join("\n");
+        assert!(screen.contains("리뷰 실행 실패.") && !screen.contains("조치 필요"));
+        press(&mut state, KeyCode::Left);
+        assert!(draw(&mut state, 60, 20).join("\n").contains("조치 필요"));
+    }
+
+    #[test]
+    fn keys_reach_every_view_and_escape_never_stops_a_job() {
+        let mut state = board();
+        state.running = true;
+        state.show_output = true;
+        state.push_line("job line");
+        assert!(draw(&mut state, 100, 30).join("\n").contains("job line"));
+        assert_eq!(press(&mut state, KeyCode::Esc), Action::None);
+        assert!(state.show_output, "a running job stays visible");
+        assert_eq!(press(&mut state, KeyCode::Char('x')), Action::Stop);
+        assert_eq!(press(&mut state, KeyCode::Char('o')), Action::OpenPr);
+        assert_eq!(press(&mut state, KeyCode::Char('r')), Action::Refresh);
+        press(&mut state, KeyCode::Char('l'));
+        assert_eq!((state.view, state.log_mode), (View::Logs, LogMode::Output));
+        press(&mut state, KeyCode::Char('e'));
+        assert_eq!(state.log_mode, LogMode::All);
+        press(&mut state, KeyCode::Esc);
+        state.running = false;
+        press(&mut state, KeyCode::Esc);
+        assert!(!state.show_output);
+
+        press(&mut state, KeyCode::Char(','));
+        assert_eq!(state.view, View::Menu);
+        assert_eq!(press(&mut state, KeyCode::Char('o')), Action::None);
         press(&mut state, KeyCode::End);
-        draw(&mut state, 100, 26);
-        assert_eq!(state.scroll, 1000 - viewport);
-        state.push_line("newest");
-        draw(&mut state, 100, 26);
-        assert_eq!(state.scroll, 1000 - viewport, "End follows new lines");
-        state.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert!(state.scroll < 1000 - viewport);
-        press(&mut state, KeyCode::Tab);
-        assert_eq!(state.tab, ActiveTab::Menu);
-        press(&mut state, KeyCode::Tab);
-        assert_eq!(state.tab, ActiveTab::Logs);
-        press(&mut state, KeyCode::Tab);
-        assert_eq!(state.tab, ActiveTab::Repos);
+        assert_eq!(state.menu_index, MENU.len());
+        let screen = draw(&mut state, 100, 30).join("\n");
+        assert!(screen.contains("› ● 켜짐 demo/one"), "{screen}");
+        assert_eq!(press(&mut state, KeyCode::Enter), Action::Activate);
+        press(&mut state, KeyCode::Char('?'));
+        assert!(
+            draw(&mut state, 100, 30)
+                .join("\n")
+                .contains("키보드 도움말")
+        );
+        press(&mut state, KeyCode::Esc);
+        assert_eq!((state.show_help, state.view), (false, View::Menu));
+    }
+
+    #[test]
+    fn clicks_skip_section_titles_in_a_scrolled_list() {
+        let mut state = board();
+        let cards = (0..50)
+            .map(|i| {
+                let group = if i < 25 {
+                    Group::Attention
+                } else {
+                    Group::Waiting
+                };
+                card("demo/one", 100 - i, group)
+            })
+            .collect();
+        state.set_cards(cards);
+        draw(&mut state, 100, 20);
+        assert_eq!(state.hits.items[..2], [None, Some(0)]);
         for _ in 0..30 {
             press(&mut state, KeyCode::Down);
         }
-        draw(&mut state, 100, 26);
+        draw(&mut state, 100, 20);
         assert!(state.list_offset > 0);
-        let click_at = |r: Rect| MouseEvent {
-            column: r.x,
-            row: r.y,
-            kind: MouseEventKind::Down(MouseButton::Left),
-            modifiers: KeyModifiers::NONE,
+        assert!(state.hits.items.contains(&Some(30)));
+        let title = state.hits.items.iter().position(Option::is_none).unwrap();
+        let click = |state: &mut State, row: usize| {
+            state.click(MouseEvent {
+                column: state.hits.list_rows.x,
+                row: state.hits.list_rows.y + row as u16,
+                kind: MouseEventKind::Down(MouseButton::Left),
+                modifiers: KeyModifiers::NONE,
+            })
         };
-        state.click(click_at(state.hits.list_rows));
-        assert_eq!(state.repo_index, state.list_offset);
-        state.click(click_at(state.hits.stream));
-        assert_eq!(state.tab, ActiveTab::Stream);
-        state.click(click_at(state.hits.tabs[2]));
-        assert_eq!(state.tab, ActiveTab::Menu);
+        click(&mut state, title);
+        assert_eq!(state.card_index, 30);
+        click(&mut state, title + 1);
+        assert_eq!(state.card_index, 25);
         press(&mut state, KeyCode::Char('m'));
-        state.click(click_at(state.hits.stream));
-        assert_eq!(state.tab, ActiveTab::Menu);
+        click(&mut state, title + 2);
+        assert_eq!(state.card_index, 25);
+    }
+
+    #[test]
+    fn output_scrollback_is_bounded_and_holds_its_place() {
+        let mut state = State::default();
+        state.view = View::Logs;
+        state.log_mode = LogMode::Output;
+        for i in 0..1050 {
+            state.push_line(&format!("{i:04} {}\x1b\u{009b}", "x".repeat(120)));
+        }
+        draw(&mut state, 100, 26);
+        assert_eq!(state.lines.len(), 1000);
+        assert!(state.lines[0].starts_with("0050"));
+        let rows_per_line = state.stream_rows / 1000;
+        assert!(rows_per_line >= 2);
+        let tail = state.scroll;
+        assert_eq!(tail, state.stream_rows - state.viewport);
+        press(&mut state, KeyCode::PageUp);
+        let held = state.scroll;
+        assert!(held < tail);
+        state.push_line("new");
+        assert!(draw(&mut state, 100, 26).join("\n").contains("더 있음"));
+        assert_eq!(state.scroll, held - rows_per_line);
+        press(&mut state, KeyCode::Home);
+        assert_eq!(state.scroll, 0);
+        press(&mut state, KeyCode::End);
+        state.push_line("newest");
+        assert!(draw(&mut state, 100, 26).join("\n").contains("newest"));
+    }
+
+    #[test]
+    fn text_helpers_respect_display_width() {
+        assert_eq!(wrap("aaaa bbbb cccc", 9), vec!["aaaa bbbb", "cccc"]);
+        assert_eq!(wrap("가나다라", 4), vec!["가나", "다라"]);
+        assert!(wrap("x", 0).is_empty());
+        for width in 21..40 {
+            for row in wrap(&format!("é x {}", "나".repeat(19)), width) {
+                assert!(text_width(&row) <= width, "{width}: {row:?}");
+            }
+        }
+        assert_eq!(short_daemon("not loaded (io.a2review.daemon)"), "○ 꺼짐");
+        assert_eq!(short_daemon("loaded / active (a2review.timer)"), "● 켜짐");
+        assert_eq!(short_daemon("loaded / inactive (a2review.timer)"), "○ 꺼짐");
+        assert_eq!(short_daemon("확인 실패: daemon error"), "확인 실패");
     }
 }

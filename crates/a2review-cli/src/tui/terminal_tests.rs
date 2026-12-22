@@ -154,7 +154,7 @@ fn panic_restores_terminal_without_screen_drop() {
 
 #[test]
 fn updater_failure_leaves_diagnostic_visible_and_identifies_only_rejected_binary() {
-    use super::{Capture, Dashboard, State};
+    use super::{Capture, Dashboard};
     use std::path::Path;
 
     let mut command = Command::new("/bin/sh");
@@ -162,17 +162,8 @@ fn updater_failure_leaves_diagnostic_visible_and_identifies_only_rejected_binary
         "-c",
         "printf 'A2REVIEW_REJECTED_UPDATE=42:7\nrollback could not be completed\n' >&2; exit 1",
     ]);
-    let mut app = Dashboard {
-        path: Path::new("unused"),
-        state: State::default(),
-        capture: None,
-        updater: Some(Capture::spawn(command, None).unwrap()),
-        rejected_update: None,
-        capture_kind: None,
-        deferred_capture: None,
-        pending: None,
-        onboard: false,
-    };
+    let mut app = Dashboard::new(Path::new("unused"));
+    app.updater = Some(Capture::spawn(command, None).unwrap());
     let deadline = Instant::now() + Duration::from_secs(3);
     while app.updater.is_some() {
         app.poll_update();
@@ -192,4 +183,31 @@ fn updater_failure_leaves_diagnostic_visible_and_identifies_only_rejected_binary
         "{}",
         app.state.status
     );
+}
+
+#[test]
+fn an_early_repository_error_reaches_the_output_before_the_refresh_ends() {
+    use super::{Dashboard, prs::Refresh};
+    use std::path::Path;
+
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf '[\"demo/down\",\"HTTP 502\",false]\n'; /bin/sleep 0.2; printf '[\"demo/one\",null,false]\n'",
+    ]);
+    let mut app = Dashboard::new(Path::new("unused"));
+    app.refresh = Some(Refresh::spawn(command).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.refresh.is_some() {
+        app.poll_refresh();
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let shown = app
+        .state
+        .lines
+        .iter()
+        .filter(|line| line.contains("demo/down: HTTP 502"))
+        .count();
+    assert_eq!(shown, 1);
 }

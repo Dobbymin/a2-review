@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::process::{Command, Stdio};
 
+/// `list_open_prs` returns at most this many PRs.
+pub const OPEN_PR_LIMIT: usize = 30;
 const PR_JSON_FIELDS: &str = "number,author,title,body,isDraft,isCrossRepository,headRefOid,headRefName,baseRefOid,baseRefName,changedFiles,labels,files,comments,commits";
 const GITHUB_HOST: &str = "github.com";
 const REPOSITORIES_ENDPOINT: &str =
@@ -188,7 +190,7 @@ impl GhClient {
                 "--state",
                 "open",
                 "--limit",
-                "30",
+                &OPEN_PR_LIMIT.to_string(),
                 "--json",
                 PR_JSON_FIELDS,
             ])
@@ -215,6 +217,22 @@ impl GhClient {
             ));
         }
         Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    /// Open the PR page in the user's browser. May block until the browser exits.
+    pub fn open_pr(&self, repo: &str, pr_number: u64) -> Result<()> {
+        let num = pr_number.to_string();
+        let out = self
+            .command()
+            .args(["pr", "view", &num, "--repo", repo, "--web"])
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(A2ReviewError::GitHub(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn fetch_head_sha(&self, repo: &str, pr_number: u64) -> Result<String> {

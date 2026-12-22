@@ -9,6 +9,8 @@ use std::time::Instant;
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Probe {
     Inspect,
+    /// Prints one line per open PR instead of a single value.
+    Prs,
     Review,
     EnsureDaemon,
     StopDaemon,
@@ -16,6 +18,9 @@ pub(crate) enum Probe {
 
 impl Probe {
     pub(crate) fn execute(self, path: &Path) -> Result<Value, String> {
+        if matches!(self, Self::Prs) {
+            return prs::print_open_prs(path).map(|()| Value::Null);
+        }
         if matches!(self, Self::StopDaemon) {
             return uninstall_daemon().map(Value::String).map_err(err);
         }
